@@ -175,7 +175,8 @@ class ProtoCSP:
 
     def generate(self, target_composition_str: str, max_bases: int = 3, top_k: int = 5, min_atoms: int = 20, 
                  randomize_scaling: bool = False, manual_base_struct: Optional[Structure] = None, manual_base_id: str = "",
-                 symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000) -> List[Dict[str, Any]]:
+                 symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                 sqs_seed: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         Main entry point. Generates candidates.
         Returns: List of Dictionaries [{'structure': S, 'id': '...', 'energy_per_atom': ...}, ...]
@@ -231,13 +232,29 @@ class ProtoCSP:
                 multipliers = [1.0]
                 # Only do 1 attempt since enumlib returns a deterministic ranked list
                 attempts = 1 
+            elif sqs and not randomize_scaling:
+                # Each SQS call already yields up to top_k ranked structures for a given
+                # supercell size; only visit distinct target supercell sizes instead of
+                # repeating identical multi-million-iteration SQS runs.
+                multipliers = [1.0, 2.0, 3.0]
+                attempts = len(multipliers)
             else:
                 multipliers = [1.0, 1.0, 1.0, 2.0, 3.0]
                 attempts = max(2, top_k * 3)
 
+            total_target = sum(target_comp.values())
+            valid_fracs = [target_comp.get(e) / total_target for e in target_comp.elements if target_comp.get(e) > 0]
+            needed_atoms_est = int(math.ceil(1.0 / min(valid_fracs))) if valid_fracs else 1
+            seen_sqs_sizes = set()
+
             for i in range(attempts):
-                mult = random.choice(multipliers)
+                mult = multipliers[i] if (sqs and not randomize_scaling and not symmetrize) else random.choice(multipliers)
                 current_min_atoms = int(min_atoms * mult)
+                if sqs and not randomize_scaling and not symmetrize:
+                    eff_size = min(max(needed_atoms_est, current_min_atoms, manual_base_struct.num_sites), self.MAX_ATOMS)
+                    if eff_size in seen_sqs_sizes:
+                        continue
+                    seen_sqs_sizes.add(eff_size)
                 try:
                     candidates = self._generate_doped_structure(
                         base_entry, 
@@ -249,12 +266,16 @@ class ProtoCSP:
                         top_k=top_k,
                         sqs=sqs,
                         sqs_mode=sqs_mode,
-                        sqs_iterations=sqs_iterations
+                        sqs_iterations=sqs_iterations,
+                        sqs_seed=sqs_seed,
                     )
                     if candidates:
-                        # Use extend because candidates is now a list
+                        # Preserve inner doping provenance inside parentheses while keeping
+                        # the 'Manual Base Doping (...)' prefix for filename compatibility.
                         for cand in candidates:
-                            cand['method'] = f'Manual Base Doping (Target Size: ~{current_min_atoms})'
+                            orig_method = cand.get('method', 'Doping')
+                            cand['doping_method'] = orig_method
+                            cand['method'] = f'Manual Base Doping ({orig_method}; Target Size: ~{current_min_atoms})'
                         guesses.extend(candidates)
                     
                 except Exception as e:
@@ -356,8 +377,8 @@ class ProtoCSP:
         if base_entries:
             doped_guesses = []
             
-            # --- MODIFIED LOGIC FOR SYMMETRIZE ---
-            if symmetrize:
+            # --- MODIFIED LOGIC FOR SYMMETRIZE / DETERMINISTIC SQS ---
+            if symmetrize or (sqs and not randomize_scaling):
                 attempts_per_base = 1
             else:
                 attempts_per_base = max(2, (top_k * 3) // len(base_entries))
@@ -381,7 +402,8 @@ class ProtoCSP:
                             top_k=top_k,
                             sqs=sqs,                     
                             sqs_mode=sqs_mode,
-                            sqs_iterations=sqs_iterations
+                            sqs_iterations=sqs_iterations,
+                            sqs_seed=sqs_seed,
                         )
                         if candidates_list:
                             # Use extend because it now returns a list
@@ -492,7 +514,8 @@ class ProtoCSP:
 
     def _generate_doped_structure(self, base_entry: Dict[str, Any], major_elements: List[Element], target_comp: Composition, 
                                   min_atoms: int = 20, randomize_scaling: bool = False, symmetrize: bool = False, top_k: int = 1,
-                                  sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000) -> Optional[List[Dict[str, Any]]]:
+                                  sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                                  sqs_seed: Optional[int] = None) -> Optional[List[Dict[str, Any]]]:
         """
         Generates doped supercell. Handles 1->N element mapping (Solid Solution Base).
         """
@@ -776,52 +799,62 @@ class ProtoCSP:
                         host_el = max(site.species, key=site.species.get)
                         clean_supercell.replace(i, host_el)
                         
-                    # 2. Build config_dict using pure Python types
+                    # 2. Build config_dict compatible with sqsgenerator >=0.5 (with 0.4 fallback)
+                    iter_mode = sqs_mode if sqs_mode in ('random', 'systematic') else 'random'
+                    site_species = [site.specie.symbol for site in clean_supercell.sites]
+                    unique_parent_species = set(site_species)
                     config_dict = {
                         'structure': {
                             'lattice': clean_supercell.lattice.matrix.tolist(),
                             'coords': [site.frac_coords.tolist() for site in clean_supercell.sites],
-                            'species': [site.specie.symbol for site in clean_supercell.sites]
+                            'species': site_species,
                         },
                         'iterations': int(sqs_iterations),
-                        'max_output_configurations': int(top_k),
-                        'mode': 'random',
-                        'shell_weights': {1: 1.0}
+                        'max_results_per_objective': max(int(top_k), 10),
+                        'iteration_mode': iter_mode,
+                        'shell_weights': {1: 1.0},
                     }
+                    if sqs_seed is not None:
+                        config_dict['seed'] = int(sqs_seed)
+                        config_dict['thread_config'] = [1]
 
                     # 3. Format composition dictionary
-                    if len(host_to_mix) == 1:
-                        # Single sublattice doping (e.g. Steel) -> Use flat dict + 'which'
+                    if len(host_to_mix) == 1 and len(unique_parent_species) == 1:
+                        # Pure single-sublattice parent -> flat composition dict (no legacy 'which')
                         host = list(host_to_mix.keys())[0]
                         dopant_counts = host_to_mix[host]
-                        
-                        n_sites = sum(1 for site in clean_supercell if site.specie.symbol == host.symbol)
+                        n_sites = len(site_species)
                         total_dopants = sum(dopant_counts.values())
                         rem_host = n_sites - total_dopants
-                        
                         flat_comp = {host.symbol: int(rem_host)}
                         for dopant, count in dopant_counts.items():
                             flat_comp[dopant.symbol] = int(count)
-                            
                         config_dict['composition'] = flat_comp
-                        config_dict['which'] = host.symbol
                     else:
-                        # Multi-sublattice doping (e.g. Perovskites) -> Use nested dicts
+                        # Multi-species parent (single- or multi-sublattice doping) -> nested sublattice dict
                         sqs_comp = {}
                         for host, dopant_counts in host_to_mix.items():
-                            n_sites = sum(1 for site in clean_supercell if site.specie.symbol == host.symbol)
+                            n_sites = sum(1 for sym in site_species if sym == host.symbol)
                             total_dopants = sum(dopant_counts.values())
                             rem_host = n_sites - total_dopants
-                            
                             sub_dict = {host.symbol: int(rem_host)}
                             for dopant, count in dopant_counts.items():
                                 sub_dict[dopant.symbol] = int(count)
                             sqs_comp[host.symbol] = sub_dict
-                            
                         config_dict['composition'] = sqs_comp
 
-                    # 4. Parse config and catch hidden C++ ParseErrors
+                    # 4. Parse config (fallback to 0.4.x parameter names if running older sqsgenerator)
                     parsed = parse_config(config_dict)
+                    if hasattr(parsed, 'msg') and getattr(parsed, 'key', '') in ('iteration_mode', 'max_results_per_objective'):
+                        legacy_cfg = dict(config_dict)
+                        legacy_cfg['mode'] = legacy_cfg.pop('iteration_mode')
+                        legacy_cfg['max_output_configurations'] = int(top_k)
+                        legacy_cfg.pop('max_results_per_objective', None)
+                        if len(host_to_mix) == 1:
+                            host = list(host_to_mix.keys())[0]
+                            legacy_cfg['composition'] = config_dict['composition'].get(host.symbol, config_dict['composition'])
+                            legacy_cfg['which'] = host.symbol
+                        parsed = parse_config(legacy_cfg)
                     if hasattr(parsed, 'msg'):
                         raise ValueError(f"sqsgenerator parse error on key '{parsed.key}': {parsed.msg}")
                         
@@ -896,28 +929,26 @@ class ProtoCSP:
                         # while allowing *different* elements to randomly cluster. This creates diverse 
                         # local coordination environments across the top_k structures for the MLIP to evaluate.
                         placed_sites = []
+                        cand_mask = np.zeros(len(current_supercell), dtype=bool)
+                        cand_mask[candidate_sites] = True
+                        min_dists = np.full(len(current_supercell), np.inf, dtype=float)
                         
                         for _ in range(count):
-                            if not candidate_sites: 
+                            avail = np.flatnonzero(cand_mask)
+                            if avail.size == 0:
                                 print(f"[WARNING] Not enough {host.symbol} sites to substitute with {dopant.symbol}!")
                                 break
                                 
                             if not placed_sites:
                                 # Randomizing the first site ensures every 'attempt' yields a totally different overall configuration
-                                chosen_site = random.choice(candidate_sites)
+                                chosen_site = int(random.choice(avail.tolist()))
                             else:
-                                best_site = candidate_sites[0]
-                                max_min_dist = -1
-                                for site_idx in candidate_sites:
-                                    min_dist = min([dist_matrix[site_idx][p] for p in placed_sites])
-                                    if min_dist > max_min_dist:
-                                        max_min_dist = min_dist
-                                        best_site = site_idx
-                                chosen_site = best_site
+                                chosen_site = int(avail[int(np.argmax(min_dists[avail]))])
                                 
                             current_supercell.replace(chosen_site, dopant)
                             placed_sites.append(chosen_site)
-                            candidate_sites.remove(chosen_site)        
+                            cand_mask[chosen_site] = False
+                            np.minimum(min_dists, dist_matrix[:, chosen_site], out=min_dists)        
 
                     # Handle Interstitials if they exist
                     if interstitial_tasks:
