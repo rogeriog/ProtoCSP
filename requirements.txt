@@ -4,3 +4,30 @@ polars>=1.36.1
 numpy>=1.21.0
 tqdm>=4.64.0
 huggingface_hub>=0.20.0
+ase>=3.22.0
+# ^ unconditional import in protocsp/mlip_utils.py — was missing here.
+#   Both ASE <3.26 (ase.constraints.UnitCellFilter) and >=3.26
+#   (ase.filters.UnitCellFilter) are supported via import fallback.
+
+# --- Optional, engine-dependent (imported lazily / behind HAVE_* guards) ---
+#
+# sqsgenerator      — required ONLY for the SQS generation path
+#                     (parse_config/optimize/to_pymatgen, function-level
+#                     import in core.py). Both 0.4.x and 0.5.x are supported
+#                     (config keys are translated automatically).
+#                     Install per platform:
+#                       glibc >= 2.34:  pip install sqsgenerator
+#                       older glibc:    conda install -c conda-forge sqsgenerator
+#
+# torch + mace-torch — for engine="mace" (MACE-MP / MACE-MH-1 relaxations).
+#                     mace-torch>=0.3.17 recommended (adds enable_cueq).
+#                     Optional accel: cuequivariance==0.13.0 +
+#                     cuequivariance-torch==0.13.0 +
+#                     cuequivariance-ops-torch-cuXX==0.13.0 (cuXX = torch CUDA
+#                     build). Auto-detected; e3nn kernels used if absent.
+#
+# fairchem-core     — for engine="esen" / engine="uma"
+# m3gnet            — for engine="m3gnet"
+# calorine          — for engine="nep" / "calorine"
+# tensorflow        — opportunistically imported in mlip_utils (sets
+#                     HAVE_TENSORFLOW); not currently required by any engine
