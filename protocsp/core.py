@@ -52,6 +52,12 @@ def _pymatgen_to_lemat_anon(anon: str) -> str:
         AB2    -> A2B
         A2B3   -> A3B2
     """
+    # LeMat anonymous-formula classes use integer stoichiometries. Fractional
+    # pymatgen keys (common for solid solutions) have no exact LeMat class;
+    # returning them unchanged avoids silently converting them to a wrong
+    # integer prototype family (the generalized-grouping path handles them).
+    if '.' in anon:
+        return anon
     parts = re.findall(r'([A-Z])(\d*)', anon)
     counts = [int(num) if num else 1 for _, num in parts]
     counts.sort(reverse=True)
@@ -106,30 +112,24 @@ class ProtoCSP:
                 
                 entries = []
                 for row in df.iter_rows(named=True):
-                    try:
-                        # Build the pymatgen Structure directly from the native Parquet arrays
-                        struct = Structure(
-                            lattice=row["lattice_vectors"],
-                            species=row["species_at_sites"],
-                            coords=row["cartesian_site_positions"],
-                            coords_are_cartesian=True
-                        )
-                        
-                        energy = row.get("energy")
-                        nsites = row.get("nsites")
-                        e_per_atom = energy / nsites if energy is not None and nsites else None
-                        
-                        # Build the entry dict matching the expected ProtoCSP format
-                        entry = {
-                            'structure': struct,  # Already hydrated!
-                            'id': row.get("immutable_id"),
-                            'reduced_formula': row.get("chemical_formula_reduced"),
-                            'energy_per_atom': e_per_atom
-                        }
-                        entries.append(entry)
-                    except Exception as e:
-                        print(f"[DEBUG] Failed to reconstruct {row.get('immutable_id')}: {e}")
-                        continue
+                    energy = row.get("energy")
+                    nsites = row.get("nsites")
+                    e_per_atom = energy / nsites if energy is not None and nsites else None
+
+                    # Keep parquet rows lazy. Broad anonymous classes can contain
+                    # hundreds of thousands of structures; ranking/exact-match
+                    # logic only needs metadata, so constructing pymatgen objects
+                    # for every row here needlessly exhausts memory. Hydration
+                    # happens in _hydrate_entry only for shortlisted prototypes.
+                    entry = {
+                        'id': row.get("immutable_id"),
+                        'reduced_formula': row.get("chemical_formula_reduced"),
+                        'energy_per_atom': e_per_atom,
+                        '_parquet_lattice': row.get("lattice_vectors"),
+                        '_parquet_species': row.get("species_at_sites"),
+                        '_parquet_coords': row.get("cartesian_site_positions"),
+                    }
+                    entries.append(entry)
                 return entries
             
             except Exception as e:
@@ -171,6 +171,18 @@ class ProtoCSP:
                 except Exception:
                     return None
             return entry
+
+        if '_parquet_lattice' in entry:
+            try:
+                entry['structure'] = Structure(
+                    lattice=entry.pop('_parquet_lattice'),
+                    species=entry.pop('_parquet_species'),
+                    coords=entry.pop('_parquet_coords'),
+                    coords_are_cartesian=True,
+                )
+                return entry
+            except Exception:
+                return None
         return None
 
     def generate(self, target_composition_str: str, max_bases: int = 3, top_k: int = 5, min_atoms: int = 20, 
