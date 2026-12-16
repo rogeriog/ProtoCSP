@@ -511,7 +511,30 @@ class ProtoCSP:
         except ValueError:
             return None
 
-    def _generate_doped_structure(self, base_entry: Dict[str, Any], major_elements: List[Element], target_comp: Composition, 
+    def _commensurate_scaling(self, struct: Structure, fractions: Dict[Element, float],
+                              min_sites: int) -> Optional[List[int]]:
+        """Smallest supercell [a, b, c] whose site count makes every element count an integer.
+
+        Without this, a base cell larger than min_sites is kept as is and the per-element
+        rounding below changes the stoichiometry (e.g. Cd3Ni on 6 B sites becomes Cd4Ni2).
+        Among factorizations of the chosen multiplier, the most nearly cubic one is returned.
+        """
+        n = struct.num_sites
+        a, b, c = struct.lattice.abc
+        k_min = max(1, math.ceil(min_sites / n))
+        for k in range(k_min, self.MAX_ATOMS // n + 1):
+            sites = n * k
+            if any(abs(f * sites - round(f * sites)) > 1e-6 for f in fractions.values()):
+                continue
+            shapes = [(i, j, k // (i * j)) for i in range(1, k + 1) if k % i == 0
+                      for j in range(1, k // i + 1) if (k // i) % j == 0]
+            def anisotropy(s):
+                edges = (s[0] * a, s[1] * b, s[2] * c)
+                return max(edges) / min(edges)
+            return list(min(shapes, key=anisotropy))
+        return None
+
+    def _generate_doped_structure(self, base_entry: Dict[str, Any], major_elements: List[Element], target_comp: Composition,
                                   min_atoms: int = 20, randomize_scaling: bool = False, symmetrize: bool = False, top_k: int = 1,
                                   sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
                                   site_map: Optional[Dict[str, str]] = None) -> Optional[List[Dict[str, Any]]]:
@@ -562,8 +585,12 @@ class ProtoCSP:
         target_cluster_size = min(target_cluster_size, self.MAX_ATOMS)
         
         current_size = transmuted_base.num_sites
-        
-        if target_cluster_size > current_size:
+        commensurate = None if randomize_scaling else self._commensurate_scaling(
+            transmuted_base, fractions, target_cluster_size)
+
+        if commensurate:
+            scaling_matrix = commensurate
+        elif target_cluster_size > current_size:
             # --- SMART CUBIC SCALING WITH RANDOMIZATION ---
             a, b, c = transmuted_base.lattice.abc
             target_volume = (target_cluster_size / current_size) * transmuted_base.volume
