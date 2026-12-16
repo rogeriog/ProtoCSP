@@ -7,8 +7,10 @@ import logging
 import re
 import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
-from ase.constraints import UnitCellFilter
-from ase.filters import ExpCellFilter
+try:
+    from ase.filters import ExpCellFilter, UnitCellFilter
+except ImportError:
+    from ase.constraints import ExpCellFilter, UnitCellFilter
 from ase.optimize import BFGS, FIRE
 from ase.io import read
 
@@ -241,7 +243,7 @@ def relax_structure(atoms, calculator, engine, fmax, output_dir, use_mace_prerel
     if use_mace_prerelax and engine in ("uma", "esen") and HAVE_MACE:
         atoms = pre_relax_mace(atoms)
 
-    atoms.set_calculator(calculator)
+    atoms.calc = calculator
     relaxed_atoms = None
 
     if engine == "gpumd":
@@ -302,7 +304,16 @@ def initialize_calculator(engine, model_name="medium-omat-0", checkpoint_path=No
         calculator = M3GNetCalculator(potential=potential, stress_weight=0.01)
     elif engine == "mace":
         if not HAVE_MACE: sys.exit("[ERROR] MACE not found.")
-        calculator = mace_mp(model=model_name, dispersion=False, default_dtype="float64", device=get_mace_device(), stress=True)
+        dev = get_mace_device()
+        mace_kwargs = dict(model=model_name, dispersion=False, default_dtype="float64", device=dev, stress=True)
+        if dev == "cuda":
+            try:
+                import cuequivariance  # noqa: F401
+                import cuequivariance_torch  # noqa: F401
+                mace_kwargs["enable_cueq"] = True
+            except ImportError:
+                pass
+        calculator = mace_mp(**mace_kwargs)
     elif engine == "esen":
         if not HAVE_ESEN: sys.exit("[ERROR] eSEN not found.")
         import torch

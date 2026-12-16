@@ -355,6 +355,7 @@ def main():
     parser.add_argument('--sqs', action='store_true', help='Use SQS generation for solid solutions')
     parser.add_argument('--sqs-mode', type=str, default='random', choices=['random', 'systematic', 'cluster'], help='SQS generation mode (default: random)')
     parser.add_argument('--sqs-iterations', type=int, default=100000, help='Iterations for SQS (default: 100000)')
+    parser.add_argument('--sqs-seed', type=int, default=None, help='Optional RNG seed for deterministic SQS generation')
 
     parser.add_argument('--save-cif', action='store_true')
     parser.add_argument('--verbose', action='store_true')
@@ -395,6 +396,9 @@ def main():
                 library_source = pickle.load(f)
         except Exception as e:
             print(f"Error loading pickle: {e}"); sys.exit(1)
+    elif args.base_cif and not os.path.isdir(args.csv_dir):
+        print("[INFO] Index not found; proceeding with empty database (--base-cif manual parent mode).")
+        library_source = {}
     else:
         print("Rebuilding index..."); library_source = build_library_index(args.csv_dir, limit=args.limit)
         if not args.index.endswith('/') and '.' in args.index:
@@ -424,7 +428,8 @@ def main():
         symmetrize=args.symmetrize,
         sqs=args.sqs,
         sqs_mode=args.sqs_mode,
-        sqs_iterations=args.sqs_iterations
+        sqs_iterations=args.sqs_iterations,
+        sqs_seed=args.sqs_seed,
     )
     generation_time = time.time() - start_time
 
