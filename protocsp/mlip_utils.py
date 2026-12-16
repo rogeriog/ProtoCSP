@@ -8,7 +8,8 @@ import re
 import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
 from ase.constraints import UnitCellFilter
-from ase.optimize import BFGS
+from ase.filters import ExpCellFilter
+from ase.optimize import BFGS, FIRE
 from ase.io import read
 
 # --- Optional Dependency Checks ---
@@ -155,9 +156,10 @@ class EnergyVolumeStopper:
         self.initial_volume = None
         self.step_count = 0
           
-    def __call__(self):  
-        self.step_count += 1  
-        atoms = self.optimizer.atoms.atoms if isinstance(self.optimizer.atoms, UnitCellFilter) else self.optimizer.atoms
+    def __call__(self):
+        self.step_count += 1
+        opt_atoms = self.optimizer.atoms
+        atoms = opt_atoms.atoms if hasattr(opt_atoms, 'atoms') else opt_atoms
           
         try:
             current_energy = atoms.get_potential_energy()
@@ -202,9 +204,43 @@ def relax_with_gpumd_native(atoms, nep_path, gpumd_binary, fmax, max_steps, outp
     except Exception:
         return None
 
-def relax_structure(atoms, calculator, engine, fmax, output_dir):
+def pre_relax_mace(atoms, n_steps=50, fmax_mace=0.5):
+    """Pre-relax atoms with MACE-MP-0 (fast, cheap) before the main MLIP.
+
+    Reduces the number of expensive UMA steps by starting from a geometry already
+    near equilibrium. Silently skips if MACE is not installed.
+    """
+    if not HAVE_MACE:
+        return atoms
+    try:
+        calc = mace_mp(model="medium", dispersion=False, default_dtype="float32",
+                       device=get_mace_device())
+        atoms_copy = atoms.copy()
+        atoms_copy.calc = calc
+        ucf = ExpCellFilter(atoms_copy)
+        opt = FIRE(ucf, logfile=None)
+        stopper = EnergyVolumeStopper(opt, max_steps=n_steps, min_iterations=3)
+        opt.attach(stopper)
+        try:
+            opt.run(fmax=fmax_mace, steps=n_steps)
+        except StopIteration:
+            pass
+        # Copy relaxed positions/cell back to original atoms object
+        atoms.set_positions(atoms_copy.get_positions())
+        atoms.set_cell(atoms_copy.get_cell())
+    except Exception as e:
+        print(f"    [MACE pre-relax] Skipped: {e}")
+    return atoms
+
+
+def relax_structure(atoms, calculator, engine, fmax, output_dir, use_mace_prerelax=False):
     """Relaxes the structure using the given calculator and engine."""
     os.makedirs(output_dir, exist_ok=True)
+
+    # Pre-relax with cheap MACE-MP-0 to reduce expensive MLIP steps
+    if use_mace_prerelax and engine in ("uma", "esen") and HAVE_MACE:
+        atoms = pre_relax_mace(atoms)
+
     atoms.set_calculator(calculator)
     relaxed_atoms = None
 
@@ -213,24 +249,16 @@ def relax_structure(atoms, calculator, engine, fmax, output_dir):
         if not nep_path: nep_path = "/globalscratch/ucl/modl/rgouvea/VibroML/GPUMD/potentials/nep/nep89_20250409/nep89_20250409.txt"
         relaxed_atoms = relax_with_gpumd_native(atoms, nep_path, GPUMD_BINARY_PATH, fmax, 1000, output_dir)
     else:
-        ucf = UnitCellFilter(atoms)
-        opt = BFGS(ucf, logfile=os.path.join(output_dir, "relax.log"))
+        ucf = ExpCellFilter(atoms)
+        opt = FIRE(ucf, logfile=os.path.join(output_dir, "relax.log"))
 
-        def terminal_log():
-            # This prints a summary every step and flushes the buffer
-            step = opt.get_number_of_steps()
-            energy = atoms.get_potential_energy() / len(atoms)
-            print(f"      [Step {step}] E/atom: {energy:.6f} eV", flush=True)
-        opt.attach(terminal_log, interval=1)
-        
-        stopper = EnergyVolumeStopper(opt, max_steps=1000, min_iterations=5)
+        stopper = EnergyVolumeStopper(opt, max_steps=500, min_iterations=5)
         opt.attach(stopper)
-        
+
         try:
             opt.run(fmax=fmax)
             relaxed_atoms = ucf.atoms.copy()
         except StopIteration:
-            print("    [Relaxation] Stopped early due to Energy/Volume criteria or max steps.")
             relaxed_atoms = ucf.atoms.copy()
         except Exception as e:
             print(f"    [Relaxation Error] Optimization failed completely: {e}")
