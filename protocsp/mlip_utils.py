@@ -146,6 +146,11 @@ def parse_gpumd_output_files(atoms, work_dir):
     return energy, forces, stress
 
 # --- Relaxation Utilities ---
+class RelaxationStopped(Exception):
+    """Raised by EnergyVolumeStopper. Not StopIteration: ASE's optimizer loop is a generator,
+    where a StopIteration from an observer becomes a RuntimeError (PEP 479)."""
+
+
 class EnergyVolumeStopper:
     def __init__(self, optimizer, energy_increase_threshold=0.5, energy_decrease_threshold=-5.0, volume_threshold=2.5, max_steps=1000, min_iterations=5):
         self.optimizer = optimizer
@@ -180,16 +185,16 @@ class EnergyVolumeStopper:
             energy_change = current_energy_per_atom - self.initial_energy_per_atom
             
             if energy_change > self.energy_increase_threshold:
-                raise StopIteration
+                raise RelaxationStopped
             if energy_change < self.energy_decrease_threshold:
-                raise StopIteration
+                raise RelaxationStopped
             if current_volume / self.initial_volume > self.volume_threshold:
-                raise StopIteration
+                raise RelaxationStopped
             if self.step_count >= self.max_steps:  
-                raise StopIteration  
+                raise RelaxationStopped
                   
-        except StopIteration:  
-            raise  
+        except RelaxationStopped:
+            raise
 
 def relax_with_gpumd_native(atoms, nep_path, gpumd_binary, fmax, max_steps, output_dir):
     gpumd_dir = os.path.join(output_dir, 'gpumd_native_relax')
@@ -225,7 +230,7 @@ def pre_relax_mace(atoms, n_steps=50, fmax_mace=0.5):
         opt.attach(stopper)
         try:
             opt.run(fmax=fmax_mace, steps=n_steps)
-        except StopIteration:
+        except RelaxationStopped:
             pass
         # Copy relaxed positions/cell back to original atoms object
         atoms.set_positions(atoms_copy.get_positions())
@@ -260,7 +265,7 @@ def relax_structure(atoms, calculator, engine, fmax, output_dir, use_mace_prerel
         try:
             opt.run(fmax=fmax)
             relaxed_atoms = ucf.atoms.copy()
-        except StopIteration:
+        except RelaxationStopped:
             relaxed_atoms = ucf.atoms.copy()
         except Exception as e:
             print(f"    [Relaxation Error] Optimization failed completely: {e}")
