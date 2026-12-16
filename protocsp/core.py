@@ -175,9 +175,12 @@ class ProtoCSP:
 
     def generate(self, target_composition_str: str, max_bases: int = 3, top_k: int = 5, min_atoms: int = 20, 
                  randomize_scaling: bool = False, manual_base_struct: Optional[Structure] = None, manual_base_id: str = "",
-                 symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000) -> List[Dict[str, Any]]:
+                 symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                 site_map: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         """
         Main entry point. Generates candidates.
+        site_map: optional {dopant symbol: host symbol} forcing which base sublattice each
+            dopant substitutes (overrides the periodic-group / electronegativity guess).
         Returns: List of Dictionaries [{'structure': S, 'id': '...', 'energy_per_atom': ...}, ...]
         """
         t0 = time.time()
@@ -215,7 +218,7 @@ class ProtoCSP:
             # 2. CHECK FOR SIMPLE TRANSMUTATION (1-to-1 element mapping)
             elif len(manual_base_struct.composition.elements) == len(target_comp.elements):
                 print("[DEBUG] Manual base has the same number of elements. Attempting transmutation...")
-                candidate = self._transmute_structure(base_entry, target_comp)
+                candidate = self._transmute_structure(base_entry, target_comp, site_map=site_map)
                 if candidate:
                     candidate['method'] = 'Manual Base (Transmuted)'
                     guesses.append(candidate)
@@ -249,7 +252,8 @@ class ProtoCSP:
                         top_k=top_k,
                         sqs=sqs,
                         sqs_mode=sqs_mode,
-                        sqs_iterations=sqs_iterations
+                        sqs_iterations=sqs_iterations,
+                        site_map=site_map
                     )
                     if candidates:
                         # Use extend because candidates is now a list
@@ -381,7 +385,8 @@ class ProtoCSP:
                             top_k=top_k,
                             sqs=sqs,                     
                             sqs_mode=sqs_mode,
-                            sqs_iterations=sqs_iterations
+                            sqs_iterations=sqs_iterations,
+                            site_map=site_map
                         )
                         if candidates_list:
                             # Use extend because it now returns a list
@@ -457,20 +462,36 @@ class ProtoCSP:
         print(f"[DEBUG] Returning top {min(len(valid_candidates), top_k)} unique candidates.")
         return valid_candidates[:top_k]
 
-    def _transmute_structure(self, parent_entry: Dict[str, Any], target_comp: Composition) -> Optional[Dict[str, Any]]:
+    def _transmute_structure(self, parent_entry: Dict[str, Any], target_comp: Composition,
+                             site_map: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
         """
         Takes a parent ENTRY (dict), transmutes the structure, and returns a new ENTRY (dict)
         carrying over metadata.
+        site_map: optional {target_symbol: base_symbol} from the caller's site assignment.
         """
         parent_struct = parent_entry['structure']
-        
+
         parent_elements = sorted(parent_struct.composition.elements, key=lambda e: e.X)
         target_elements = sorted(target_comp.elements, key=lambda e: e.X)
 
         if len(parent_elements) != len(target_elements):
-            return None 
+            return None
 
-        species_map = {p: t for p, t in zip(parent_elements, target_elements)}
+        if site_map:
+            # site_map is {target_symbol: base_symbol}; invert to {base_symbol: target_symbol}
+            base_to_target = {v: k for k, v in site_map.items()}
+            mapped = {}
+            for p in parent_elements:
+                t_sym = base_to_target.get(getattr(p, 'symbol', str(p)))
+                if t_sym:
+                    try:
+                        mapped[p] = Element(t_sym)
+                    except ValueError:
+                        pass
+            # Fall back to EN sort if the map doesn't cover all elements
+            species_map = mapped if len(mapped) == len(parent_elements) else {p: t for p, t in zip(parent_elements, target_elements)}
+        else:
+            species_map = {p: t for p, t in zip(parent_elements, target_elements)}
 
         try:
             new_struct = parent_struct.copy()
@@ -492,7 +513,8 @@ class ProtoCSP:
 
     def _generate_doped_structure(self, base_entry: Dict[str, Any], major_elements: List[Element], target_comp: Composition, 
                                   min_atoms: int = 20, randomize_scaling: bool = False, symmetrize: bool = False, top_k: int = 1,
-                                  sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000) -> Optional[List[Dict[str, Any]]]:
+                                  sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                                  site_map: Optional[Dict[str, str]] = None) -> Optional[List[Dict[str, Any]]]:
         """
         Generates doped supercell. Handles 1->N element mapping (Solid Solution Base).
         """
@@ -626,10 +648,18 @@ class ProtoCSP:
             d_radius = dopant.atomic_radius or host_radius
             ratio = d_radius / host_radius
             
+            # Priority 0: explicit site assignment from the caller
+            forced = [h for h in host_elements if site_map and dopant.symbol in site_map
+                      and getattr(h, 'symbol', str(h)) == site_map[dopant.symbol]]
             # Priority 1: Check for same periodic group
             same_group_hosts = [h for h in excess_hosts.keys() if getattr(h, 'group', -1) == getattr(dopant, 'group', -2)]
             
-            if same_group_hosts:
+            if forced:
+                target_host = forced[0]
+                is_subst = True
+                excess_hosts.setdefault(target_host, 0)
+                print(f"[DEBUG] Doping: {dopant.symbol} -> {target_host} (site_map).")
+            elif same_group_hosts:
                 target_host = same_group_hosts[0]
                 is_subst = True
                 print(f"[DEBUG] Doping: {dopant.symbol} shares a group with {target_host.symbol}. Forcing SUBSTITUTIONAL.")
