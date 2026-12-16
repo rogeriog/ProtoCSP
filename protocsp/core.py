@@ -181,6 +181,8 @@ class ProtoCSP:
         Main entry point. Generates candidates.
         site_map: optional {dopant symbol: host symbol} forcing which base sublattice each
             dopant substitutes (overrides the periodic-group / electronegativity guess).
+            A value may also be {host symbol: weight} to split one element over several
+            sublattices in proportion to the weights (e.g. Tl on both A and B sites).
         Returns: List of Dictionaries [{'structure': S, 'id': '...', 'energy_per_atom': ...}, ...]
         """
         t0 = time.time()
@@ -215,8 +217,9 @@ class ProtoCSP:
                 guesses.append(base_entry)
                 return self._finalize_candidates(guesses, top_k)
 
-            # 2. CHECK FOR SIMPLE TRANSMUTATION (1-to-1 element mapping)
-            elif len(manual_base_struct.composition.elements) == len(target_comp.elements):
+            # 2. CHECK FOR SIMPLE TRANSMUTATION (1-to-1 element mapping; cannot split an element)
+            elif (len(manual_base_struct.composition.elements) == len(target_comp.elements)
+                  and not any(isinstance(v, dict) for v in (site_map or {}).values())):
                 print("[DEBUG] Manual base has the same number of elements. Attempting transmutation...")
                 candidate = self._transmute_structure(base_entry, target_comp, site_map=site_map)
                 if candidate:
@@ -476,6 +479,8 @@ class ProtoCSP:
 
         if len(parent_elements) != len(target_elements):
             return None
+        if any(isinstance(v, dict) for v in (site_map or {}).values()):
+            return None  # a split element needs the doping path
 
         if site_map:
             # site_map is {target_symbol: base_symbol}; invert to {base_symbol: target_symbol}
@@ -511,7 +516,7 @@ class ProtoCSP:
         except ValueError:
             return None
 
-    def _commensurate_scaling(self, struct: Structure, fractions: Dict[Element, float],
+    def _commensurate_scaling(self, struct: Structure, fractions: Dict[Any, float],
                               min_sites: int) -> Optional[List[int]]:
         """Smallest supercell [a, b, c] whose site count makes every element count an integer.
 
@@ -585,8 +590,15 @@ class ProtoCSP:
         target_cluster_size = min(target_cluster_size, self.MAX_ATOMS)
         
         current_size = transmuted_base.num_sites
+        # A split element must also give an integer count on each sublattice it occupies
+        pieces = dict(fractions)
+        for el in target_comp.elements:
+            split = (site_map or {}).get(el.symbol)
+            if isinstance(split, dict):
+                total_w = sum(split.values())
+                pieces.update({(el, h): fractions[el] * w / total_w for h, w in split.items()})
         commensurate = None if randomize_scaling else self._commensurate_scaling(
-            transmuted_base, fractions, target_cluster_size)
+            transmuted_base, pieces, target_cluster_size)
 
         if commensurate:
             scaling_matrix = commensurate
@@ -674,7 +686,21 @@ class ProtoCSP:
             
             d_radius = dopant.atomic_radius or host_radius
             ratio = d_radius / host_radius
-            
+
+            split = (site_map or {}).get(dopant.symbol)
+            hosts_by_symbol = {getattr(h, 'symbol', str(h)): h for h in host_elements}
+            if isinstance(split, dict) and all(s in hosts_by_symbol for s in split):
+                total_w = sum(split.values())
+                left = count
+                for j, (sym, w) in enumerate(split.items()):
+                    n = left if j == len(split) - 1 else int(round(count * w / total_w))
+                    left -= n
+                    host = hosts_by_symbol[sym]
+                    excess_hosts[host] = excess_hosts.get(host, 0) - n
+                    substitution_tasks.append((dopant, host, n))
+                    print(f"[DEBUG] Doping: {n} {dopant.symbol} -> {sym} (split site_map).")
+                continue
+
             # Priority 0: explicit site assignment from the caller
             forced = [h for h in host_elements if site_map and dopant.symbol in site_map
                       and getattr(h, 'symbol', str(h)) == site_map[dopant.symbol]]
