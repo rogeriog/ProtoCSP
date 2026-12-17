@@ -8,10 +8,10 @@ import re
 import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
 try:
-    from ase.filters import ExpCellFilter, UnitCellFilter
+    from ase.filters import UnitCellFilter
 except ImportError:
-    from ase.constraints import ExpCellFilter, UnitCellFilter
-from ase.optimize import BFGS, FIRE
+    from ase.constraints import UnitCellFilter
+from ase.optimize import BFGS
 from ase.io import read
 
 # --- Optional Dependency Checks ---
@@ -224,8 +224,8 @@ def pre_relax_mace(atoms, n_steps=50, fmax_mace=0.5):
                        device=get_mace_device())
         atoms_copy = atoms.copy()
         atoms_copy.calc = calc
-        ucf = ExpCellFilter(atoms_copy)
-        opt = FIRE(ucf, logfile=None)
+        ucf = UnitCellFilter(atoms_copy)
+        opt = BFGS(ucf, logfile=None)
         stopper = EnergyVolumeStopper(opt, max_steps=n_steps, min_iterations=3)
         opt.attach(stopper)
         try:
@@ -256,10 +256,10 @@ def relax_structure(atoms, calculator, engine, fmax, output_dir, use_mace_prerel
         if not nep_path: nep_path = "/globalscratch/ucl/modl/rgouvea/VibroML/GPUMD/potentials/nep/nep89_20250409/nep89_20250409.txt"
         relaxed_atoms = relax_with_gpumd_native(atoms, nep_path, GPUMD_BINARY_PATH, fmax, 1000, output_dir)
     else:
-        ucf = ExpCellFilter(atoms)
-        opt = FIRE(ucf, logfile=os.path.join(output_dir, "relax.log"))
+        ucf = UnitCellFilter(atoms)
+        opt = BFGS(ucf, logfile=os.path.join(output_dir, "relax.log"))
 
-        stopper = EnergyVolumeStopper(opt, max_steps=500, min_iterations=5)
+        stopper = EnergyVolumeStopper(opt, max_steps=1000, min_iterations=5)
         opt.attach(stopper)
 
         try:

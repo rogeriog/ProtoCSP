@@ -1,4 +1,4 @@
-"""Tests for relax_structure (FIRE + ExpCellFilter) and EnergyVolumeStopper with cell filters.
+"""Tests for relax_structure (BFGS + UnitCellFilter) and EnergyVolumeStopper with cell filters.
 
 Uses ASE's EMT calculator, so no MLIP is needed. Run: python -m pytest test/test_relax.py
 """
@@ -8,13 +8,13 @@ import sys
 import pytest
 from ase.build import bulk
 from ase.calculators.emt import EMT
+from ase.filters import ExpCellFilter
 from ase.optimize import FIRE
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from protocsp import mlip_utils  # noqa: E402
-from protocsp.mlip_utils import (ExpCellFilter, EnergyVolumeStopper, RelaxationStopped,  # noqa: E402
-                                 relax_structure)
+from protocsp.mlip_utils import EnergyVolumeStopper, RelaxationStopped, relax_structure  # noqa: E402
 
 
 def rattled_cu():
@@ -52,6 +52,6 @@ def test_energy_volume_stopper_unwraps_exp_cell_filter():
 
 
 def test_relax_structure_keeps_structure_stopped_at_step_cap(tmp_path):
-    """An unreachable fmax hits the 500-step cap; the structure must still be returned."""
+    """An unreachable fmax hits the step cap; the structure must still be returned."""
     out = relax_structure(rattled_cu(), EMT(), "emt", 1e-12, str(tmp_path))
     assert out is not None
