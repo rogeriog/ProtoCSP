@@ -201,7 +201,7 @@ class ProtoCSP:
     def generate(self, target_composition_str: str, max_bases: int = 3, top_k: int = 5, min_atoms: int = 20, 
                  randomize_scaling: bool = False, manual_base_struct: Optional[Structure] = None, manual_base_id: str = "",
                  symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
-                 sqs_seed: Optional[int] = None,
+                 sqs_seed: Optional[int] = None, output_disordered: bool = False,
                  site_map: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """
         Main entry point. Generates candidates.
@@ -301,6 +301,7 @@ class ProtoCSP:
                         sqs_mode=sqs_mode,
                         sqs_iterations=sqs_iterations,
                         sqs_seed=sqs_seed,
+                        output_disordered=output_disordered,
                         site_map=site_map,
                     )
                     if candidates:
@@ -402,7 +403,9 @@ class ProtoCSP:
         # --- Strategy 2: Generalized Grouping ---
         self._debug(f"[DEBUG] Strategy 2: Attempting generalized grouping...")
         t_group = time.time()
-        mixed_candidates = self._attempt_generalized_grouping(target_comp)
+        mixed_candidates = self._attempt_generalized_grouping(
+            target_comp, sqs=sqs, sqs_mode=sqs_mode,
+            sqs_iterations=sqs_iterations, sqs_seed=sqs_seed)
         self._debug(f"[DEBUG] Strategy 2 generated {len(mixed_candidates)} candidates in {time.time()-t_group:.4f}s")
         
         if mixed_candidates:
@@ -445,6 +448,7 @@ class ProtoCSP:
                             sqs_mode=sqs_mode,
                             sqs_iterations=sqs_iterations,
                             sqs_seed=sqs_seed,
+                            output_disordered=output_disordered,
                             site_map=site_map,
                         )
                         if candidates_list:
@@ -593,6 +597,8 @@ class ProtoCSP:
                         if target_symbols - generated_symbols:
                             warnings.append('missing_target_elements')
 
+                    if final_entry.get('disordered_occupancy'):
+                        warnings.append('disordered_occupancy_output')
                     if final_entry.get('exact_candidate_count', 0) > 1:
                         warnings.append('multiple_exact_database_candidates')
                     if scaled_struct.num_sites > 500:
@@ -696,10 +702,192 @@ class ProtoCSP:
             return list(min(shapes, key=anisotropy))
         return None
 
+    @staticmethod
+    def _integer_counts_from_fractions(fractions: Dict[str, float], n_sites: int) -> Dict[str, int]:
+        """Largest-remainder conversion of fractional occupancies to integer counts."""
+        positive = {str(sym): max(0.0, float(frac)) for sym, frac in fractions.items() if float(frac) > 0.0}
+        if n_sites <= 0 or not positive:
+            raise ValueError("Cannot convert occupancies to counts for an empty sublattice.")
+        total_fraction = sum(positive.values())
+        if total_fraction <= 0:
+            raise ValueError("Occupancy fractions sum to zero.")
+
+        raw = {}
+        for sym, frac in positive.items():
+            value = frac / total_fraction * n_sites
+            nearest = round(value)
+            raw[sym] = float(nearest) if abs(value - nearest) < 1e-8 else value
+
+        counts = {sym: int(math.floor(value)) for sym, value in raw.items()}
+        remaining = n_sites - sum(counts.values())
+        by_remainder = sorted(raw, key=lambda sym: (-(raw[sym] - math.floor(raw[sym])), sym))
+        while remaining > 0:
+            progressed = False
+            for sym in by_remainder:
+                if remaining == 0:
+                    break
+                counts[sym] += 1
+                remaining -= 1
+                progressed = True
+            if not progressed:
+                raise ValueError("Could not allocate integer occupancy counts.")
+        while remaining < 0:
+            progressed = False
+            for sym in reversed(by_remainder):
+                if remaining == 0:
+                    break
+                if counts[sym] > 0:
+                    counts[sym] -= 1
+                    remaining += 1
+                    progressed = True
+            if not progressed:
+                raise ValueError("Could not reconcile integer occupancy counts.")
+        return {sym: count for sym, count in counts.items() if count > 0}
+
+    def _run_sqs_ordering(self, template_struct: Structure, composition: Union[Dict[str, int], List[Dict[str, Any]]],
+                          sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                          sqs_seed: Optional[int] = None, max_results: int = 1) -> List[Tuple[Structure, float]]:
+        """Run sqsgenerator on an ordered template and return unique ``(structure, objective)`` pairs."""
+        import hashlib
+        from sqsgenerator import parse_config, optimize, to_pymatgen
+
+        def composition_entries():
+            if isinstance(composition, dict):
+                entry = {'sites': list(range(template_struct.num_sites))}
+                entry.update(composition)
+                return [entry]
+            return composition
+
+        def resolve_indices(entry, species_template):
+            sites = entry.get('sites')
+            if isinstance(sites, str):
+                return [i for i, site in enumerate(species_template) if site.specie.symbol == sites]
+            if isinstance(sites, (list, tuple)):
+                if all(isinstance(i, (int, np.integer)) for i in sites):
+                    return [int(i) for i in sites]
+                labels = set(str(s) for s in sites)
+                return [i for i, site in enumerate(species_template) if site.specie.symbol in labels]
+            raise ValueError(f"Unsupported sqsgenerator sites specification: {sites!r}")
+
+        # This 0.4.9 pre-release silently accepts but does not honor a seed for
+        # random shuffling. For seeded single-sublattice runs, use a bounded
+        # systematic traversal instead: deterministic, still sqsgenerator, and
+        # capped at sqs_iterations through the callback below.
+        entries = composition_entries()
+        seeded_systematic = sqs_seed is not None and len(entries) == 1
+        iter_mode = sqs_mode if sqs_mode in ('random', 'systematic') else 'random'
+        if seeded_systematic:
+            iter_mode = 'systematic'
+
+        # Resolve species-based sublattice selectors against the pristine template
+        # before any seeded redistribution. Explicit indices are necessary once the
+        # template already contains dopants (otherwise "sites": "Cs" would select
+        # only the still-Cs positions rather than the original Cs sublattice).
+        resolved_entries = []
+        for entry in entries:
+            indices = resolve_indices(entry, template_struct)
+            counts = {str(k): int(v) for k, v in entry.items() if k != 'sites' and int(v) > 0}
+            if sum(counts.values()) != len(indices):
+                raise ValueError(
+                    f"SQS composition supplies {sum(counts.values())} atoms for {len(indices)} selected sites."
+                )
+            resolved_entries.append((indices, counts))
+
+        normalized_entries = []
+        for indices, counts in resolved_entries:
+            normalized = {'sites': indices}
+            normalized.update(counts)
+            normalized_entries.append(normalized)
+        config_composition = composition if isinstance(composition, dict) else normalized_entries
+
+        if sqs_seed is not None:
+            rng = random.Random(int(sqs_seed))
+            seeded_template = template_struct.copy()
+            for indices, counts in resolved_entries:
+                atom_pool = []
+                for symbol, count in counts.items():
+                    atom_pool.extend([symbol] * count)
+                rng.shuffle(atom_pool)
+                for index, symbol in zip(indices, atom_pool):
+                    seeded_template.replace(index, symbol)
+            template_struct = seeded_template
+
+        config_dict = {
+            'structure': {
+                'lattice': template_struct.lattice.matrix.tolist(),
+                'coords': [site.frac_coords.tolist() for site in template_struct.sites],
+                'species': [site.specie.symbol for site in template_struct.sites],
+            },
+            'iterations': int(sqs_iterations),
+            'max_results_per_objective': max(int(max_results), 10),
+            'iteration_mode': iter_mode,
+            'shell_weights': {1: 1.0},
+            'composition': config_composition,
+        }
+        if isinstance(config_composition, list) and len(config_composition) > 1:
+            config_dict['sublattice_mode'] = 'split'
+        if sqs_seed is not None:
+            config_dict['seed'] = int(sqs_seed)
+            config_dict['thread_config'] = [1]
+
+        callback = None
+        if seeded_systematic:
+            # Systematic mode otherwise ignores ``iterations`` and scans the full
+            # combinatorial space. Small chunks let us stop deterministically at
+            # the requested work budget (with at most one chunk of overshoot).
+            indices, counts = resolved_entries[0]
+            total_permutations = math.factorial(len(indices))
+            for count in counts.values():
+                total_permutations //= math.factorial(count)
+            chunk_size = max(1, min(256, int(sqs_iterations), int(total_permutations)))
+            config_dict['chunk_size'] = chunk_size
+
+            def stop_at_iteration_budget(ctx):
+                if ctx.statistics.finished >= int(sqs_iterations):
+                    ctx.stop()
+
+            callback = stop_at_iteration_budget
+
+        parsed = parse_config(config_dict)
+        if hasattr(parsed, 'msg'):
+            raise ValueError(f"sqsgenerator parse error on key '{parsed.key}': {parsed.msg}")
+
+        result_pack = optimize(parsed, callback=callback) if callback is not None else optimize(parsed)
+        results = []
+        seen_sequences = set()
+        for obj_val, solutions in result_pack:
+            objective_results = []
+            for solution in solutions:
+                struct_raw = solution.structure() if callable(solution.structure) else solution.structure
+                struct = to_pymatgen(struct_raw)
+                sequence = tuple(site.specie.symbol for site in struct)
+                if sequence in seen_sequences:
+                    continue
+                seen_sequences.add(sequence)
+                objective = getattr(solution, 'objective', obj_val)
+                if sqs_seed is not None:
+                    sequence_key = hashlib.sha256(
+                        (str(int(sqs_seed)) + ':' + repr(sequence)).encode('utf-8')
+                    ).hexdigest()
+                else:
+                    sequence_key = ''
+                objective_results.append((sequence_key, struct, float(objective)))
+
+            if sqs_seed is not None:
+                objective_results.sort(key=lambda item: item[0])
+            for _sequence_key, struct, objective in objective_results:
+                results.append((struct, objective))
+                if len(results) >= max_results:
+                    return results
+
+        if not results:
+            raise ValueError("SQS optimization returned an empty result pack.")
+        return results
+
     def _generate_doped_structure(self, base_entry: Dict[str, Any], major_elements: List[Element], target_comp: Composition,
                                   min_atoms: int = 20, randomize_scaling: bool = False, symmetrize: bool = False, top_k: int = 1,
                                   sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
-                                  sqs_seed: Optional[int] = None,
+                                  sqs_seed: Optional[int] = None, output_disordered: bool = False,
                                   site_map: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
         """
         Generates doped supercell. Handles 1->N element mapping (Solid Solution Base).
@@ -952,6 +1140,52 @@ class ProtoCSP:
             for dopant, host, count in substitution_tasks:
                 host_to_mix[host][dopant] = count
 
+            if output_disordered:
+                self._debug("[DEBUG] Doping: Returning fractional-occupancy structure (output_disordered=True)...")
+                disordered_supercell = supercell.copy()
+                for host, dopant_counts in host_to_mix.items():
+                    candidate_sites = [i for i, site_host in enumerate(site_hosts) if site_host == host]
+                    n_host_sites = len(candidate_sites)
+                    total_dopants = sum(dopant_counts.values())
+                    remaining_host = n_host_sites - total_dopants
+                    if n_host_sites == 0 or remaining_host < 0:
+                        raise ValueError(
+                            f"Cannot represent {total_dopants} dopants on {n_host_sites} {host.symbol} sites."
+                        )
+
+                    mix_dict = {}
+                    if remaining_host > 0:
+                        mix_dict[host.symbol] = remaining_host / n_host_sites
+                    for dopant, count in dopant_counts.items():
+                        if count > 0:
+                            mix_dict[dopant.symbol] = count / n_host_sites
+                    occupancy_sum = sum(mix_dict.values())
+                    if abs(occupancy_sum - 1.0) > 1e-8:
+                        raise ValueError(f"Fractional occupancies on {host.symbol} sum to {occupancy_sum}, not 1.")
+                    for site_idx in candidate_sites:
+                        disordered_supercell.replace(site_idx, mix_dict)
+
+                if interstitial_tasks:
+                    disordered_supercell = self._insert_interstitials(disordered_supercell, interstitial_tasks)
+
+                mismatch = self._composition_l1_mismatch(target_comp, disordered_supercell.composition)
+                if mismatch > 1e-8:
+                    print(f"[WARNING] Disordered-output composition differs from target (L1 mismatch: {mismatch:.4f}).")
+
+                method = 'Doping (Disordered Occupancy)'
+                if interstitial_tasks:
+                    method += '; Interstitials Ordered'
+                return [{
+                    'structure': disordered_supercell,
+                    'id': f"doped_from_{base_entry.get('id', 'unknown')}_disordered",
+                    'parent_id': base_entry.get('id'),
+                    'parent_formula': base_entry.get('reduced_formula'),
+                    'parent_space_group': base_entry.get('parent_space_group', 'Unknown'),
+                    'energy_per_atom': None,
+                    'method': method,
+                    'disordered_occupancy': True,
+                }]
+
             if symmetrize:
                 self._debug(f"[DEBUG] Doping: Applying sequential symmetry-preserving enumeration (symmetrize=True)...")
                 
@@ -1062,118 +1296,90 @@ class ProtoCSP:
             elif sqs:
                 self._debug(f"[DEBUG] Doping: Applying SQS generation ({sqs_iterations:,} iterations)...")
                 try:
-                    from sqsgenerator import parse_config, optimize, to_pymatgen
-                    
                     # 1. Clean the supercell so it only has 100% pure sites
                     clean_supercell = supercell.copy()
                     for i, site in enumerate(clean_supercell):
                         host_el = max(site.species, key=site.species.get)
                         clean_supercell.replace(i, host_el)
-                        
-                    # 2. Build config_dict compatible with sqsgenerator >=0.5 (with 0.4 fallback)
-                    iter_mode = sqs_mode if sqs_mode in ('random', 'systematic') else 'random'
+
                     site_species = [site.specie.symbol for site in clean_supercell.sites]
                     unique_parent_species = set(site_species)
-                    config_dict = {
-                        'structure': {
-                            'lattice': clean_supercell.lattice.matrix.tolist(),
-                            'coords': [site.frac_coords.tolist() for site in clean_supercell.sites],
-                            'species': site_species,
-                        },
-                        'iterations': int(sqs_iterations),
-                        'max_results_per_objective': max(int(top_k), 10),
-                        'iteration_mode': iter_mode,
-                        'shell_weights': {1: 1.0},
-                    }
-                    if sqs_seed is not None:
-                        config_dict['seed'] = int(sqs_seed)
-                        config_dict['thread_config'] = [1]
 
-                    # 3. Format composition dictionary
+                    # 2. Build the sqsgenerator composition. Multi-sublattice parents use
+                    # the 0.5-style list-of-dicts format; identity entries pin untouched
+                    # sublattices and enable split-mode optimization.
                     if len(host_to_mix) == 1 and len(unique_parent_species) == 1:
-                        # Pure single-sublattice parent -> flat composition dict (no legacy 'which')
                         host = list(host_to_mix.keys())[0]
                         dopant_counts = host_to_mix[host]
                         n_sites = len(site_species)
                         total_dopants = sum(dopant_counts.values())
                         rem_host = n_sites - total_dopants
-                        flat_comp = {host.symbol: int(rem_host)}
+                        if rem_host < 0:
+                            raise ValueError(
+                                f"SQS composition invalid: {total_dopants} dopants for {n_sites} {host.symbol} sites."
+                            )
+                        sqs_composition = {}
+                        if rem_host > 0:
+                            sqs_composition[host.symbol] = int(rem_host)
                         for dopant, count in dopant_counts.items():
-                            flat_comp[dopant.symbol] = int(count)
-                        config_dict['composition'] = flat_comp
+                            if count > 0:
+                                sqs_composition[dopant.symbol] = int(count)
                     else:
-                        # Multi-species parent (single- or multi-sublattice doping) -> nested sublattice dict
-                        sqs_comp = {}
-                        for host, dopant_counts in host_to_mix.items():
+                        sqs_composition = []
+                        for host in host_elements:
                             n_sites = sum(1 for sym in site_species if sym == host.symbol)
+                            if n_sites == 0:
+                                continue
+                            dopant_counts = host_to_mix.get(host, {})
                             total_dopants = sum(dopant_counts.values())
                             rem_host = n_sites - total_dopants
-                            sub_dict = {host.symbol: int(rem_host)}
+                            if rem_host < 0:
+                                raise ValueError(
+                                    f"SQS composition invalid: {total_dopants} dopants for {n_sites} {host.symbol} sites."
+                                )
+                            sublattice_comp = {'sites': host.symbol}
+                            if rem_host > 0:
+                                sublattice_comp[host.symbol] = int(rem_host)
                             for dopant, count in dopant_counts.items():
-                                sub_dict[dopant.symbol] = int(count)
-                            sqs_comp[host.symbol] = sub_dict
-                        config_dict['composition'] = sqs_comp
+                                if count > 0:
+                                    sublattice_comp[dopant.symbol] = int(count)
+                            entry_total = sum(v for k, v in sublattice_comp.items() if k != 'sites')
+                            if entry_total != n_sites:
+                                raise ValueError(
+                                    f"SQS composition invalid on {host.symbol}: {entry_total} atoms for {n_sites} sites."
+                                )
+                            sqs_composition.append(sublattice_comp)
 
-                    # 4. Parse config (fallback to 0.4.x parameter names if running older sqsgenerator)
-                    parsed = parse_config(config_dict)
-                    if hasattr(parsed, 'msg') and getattr(parsed, 'key', '') in ('iteration_mode', 'max_results_per_objective'):
-                        legacy_cfg = dict(config_dict)
-                        legacy_cfg['mode'] = legacy_cfg.pop('iteration_mode')
-                        legacy_cfg['max_output_configurations'] = int(top_k)
-                        legacy_cfg.pop('max_results_per_objective', None)
-                        if len(host_to_mix) == 1:
-                            host = list(host_to_mix.keys())[0]
-                            legacy_cfg['composition'] = config_dict['composition'].get(host.symbol, config_dict['composition'])
-                            legacy_cfg['which'] = host.symbol
-                        parsed = parse_config(legacy_cfg)
-                    if hasattr(parsed, 'msg'):
-                        raise ValueError(f"sqsgenerator parse error on key '{parsed.key}': {parsed.msg}")
-                        
-                    # 5. Run optimization
-                    result_pack = optimize(parsed)
-                    
-                    # 6. Extract candidates using the correct iterable API
+                    sqs_results = self._run_sqs_ordering(
+                        clean_supercell,
+                        sqs_composition,
+                        sqs_mode=sqs_mode,
+                        sqs_iterations=sqs_iterations,
+                        sqs_seed=sqs_seed,
+                        max_results=top_k,
+                    )
+
                     sqs_candidates = []
-                    rank = 1
-                    
-                    # result_pack yields (objective_value, list_of_solutions)
-                    for obj_val, solutions in result_pack:
-                        for solution in solutions:
-                            if len(sqs_candidates) >= top_k:
-                                break
-                                
-                            # Handle API differences (sometimes it's a method, sometimes a property)
-                            struct_raw = solution.structure() if callable(solution.structure) else solution.structure
-                            struct = to_pymatgen(struct_raw)
-                            
-                            # Handle Interstitials sequentially AFTER SQS maps the substitutional lattice
-                            if interstitial_tasks:
-                                struct = self._insert_interstitials(struct, interstitial_tasks)
-                                
-                            sqs_candidates.append({
-                                'structure': struct,
-                                'id': f"doped_from_{base_entry.get('id', 'unknown')}_sqs_{rank}",
-                                'parent_id': base_entry.get('id'),
-                                'parent_formula': base_entry.get('reduced_formula'),
-                                'parent_space_group': base_entry.get('parent_space_group', 'Unknown'),
-                                'energy_per_atom': None,
-                                'method': f'SQS Generation (Obj: {obj_val:.4f})' + (' + Interstitials' if interstitial_tasks else '')
-                            })
-                            rank += 1
-                            
-                        if len(sqs_candidates) >= top_k:
-                            break
-                    
-                    if not sqs_candidates:
-                         raise ValueError("SQS optimization returned an empty result pack.")
-                         
+                    for rank, (struct, obj_val) in enumerate(sqs_results, start=1):
+                        # Handle Interstitials sequentially AFTER SQS maps the substitutional lattice
+                        if interstitial_tasks:
+                            struct = self._insert_interstitials(struct, interstitial_tasks)
+
+                        sqs_candidates.append({
+                            'structure': struct,
+                            'id': f"doped_from_{base_entry.get('id', 'unknown')}_sqs_{rank}",
+                            'parent_id': base_entry.get('id'),
+                            'parent_formula': base_entry.get('reduced_formula'),
+                            'parent_space_group': base_entry.get('parent_space_group', 'Unknown'),
+                            'energy_per_atom': None,
+                            'method': f'SQS Generation (Obj: {obj_val:.4f})' + (' + Interstitials' if interstitial_tasks else '')
+                        })
+
                     sqs_success = True
                     return sqs_candidates
-                    
+
                 except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    print(f"[WARNING] SQS generation failed: {e}. Falling back to Farthest-Point Sampling.")
+                    print(f"[WARNING] SQS generation failed ({type(e).__name__}: {e}). Falling back to Farthest-Point Sampling.")
                     sqs_success = False
 
             # Farthest-Point Sampling Fallback (runs if --symmetrize/sqs omitted OR if they fail)
@@ -1564,7 +1770,9 @@ class ProtoCSP:
             del amounts[remaining[0]]
 
         return best_entries, best_elements
-    def _attempt_generalized_grouping(self, target_comp: Composition) -> List[Dict[str, Any]]:
+    def _attempt_generalized_grouping(self, target_comp: Composition, sqs: bool = False,
+                                      sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                                      sqs_seed: Optional[int] = None) -> List[Dict[str, Any]]:
         """Handles complex mixing. Returns list of hydrated entries with METADATA."""
         
         total_atoms = sum(target_comp.values())
@@ -1650,11 +1858,21 @@ class ProtoCSP:
                 
                 if success:
                     new_struct = proto.copy()
+                    sublattice_labels = [max(site.species, key=site.species.get).symbol for site in new_struct]
                     for site in new_struct:
                         site.species = mapping[max(site.species, key=site.species.get)]
-                    
-                    ordered_list = self._order_disordered_structure(new_struct)
-                    
+
+                    ordered_list, ordering_method = self._order_disordered_structure(
+                        new_struct,
+                        sqs=sqs,
+                        sqs_mode=sqs_mode,
+                        sqs_iterations=sqs_iterations,
+                        sqs_seed=sqs_seed,
+                        sublattice_labels=sublattice_labels,
+                        return_method=True,
+                    )
+                    method_suffix = '; SQS' if ordering_method == 'sqs' else ''
+
                     for s in ordered_list:
                         candidates.append({
                             'structure': s,
@@ -1663,7 +1881,7 @@ class ProtoCSP:
                             'parent_formula': parent_form, 
                             'parent_space_group': parent_sg,
                             'energy_per_atom': None,
-                            'method': f'Generalized Grouping (Base: {parent_form})'
+                            'method': f'Generalized Grouping (Base: {parent_form}{method_suffix})'
                         })
                         if len(candidates) >= 5: return candidates
         return candidates
@@ -1780,86 +1998,144 @@ class ProtoCSP:
         return [x[1] for x in scored_entries]
         
     
-    def _order_disordered_structure(self, disordered_struct: Structure) -> List[Structure]:
-        import math
-        import random
-        from collections import defaultdict
-        
+    def _order_disordered_structure(self, disordered_struct: Structure,
+                                    sqs: bool = False, sqs_mode: str = 'random',
+                                    sqs_iterations: int = 100000, sqs_seed: Optional[int] = None,
+                                    sublattice_labels: Optional[List[str]] = None,
+                                    return_method: bool = False):
+        """Order a disordered structure, preferring enumlib, then SQS, then a manual fallback."""
+        def pack(structures, method):
+            return (structures, method) if return_method else structures
+
         # Cap the multiplier so we don't accidentally expand massive base structures
         max_multiplier = max(1, min(4, 80 // disordered_struct.num_sites))
-        
-        # --- Attempt 1: Rigorous Enumeration (Sequential Approach) ---
-        # Try finding the smallest possible supercell that satisfies the fractions
+
+        # --- Attempt 1: Rigorous Enumeration ---
+        # Try finding the smallest possible supercell that satisfies the fractions.
         for test_size in range(1, max_multiplier + 1):
             try:
                 est = EnumerateStructureTransformation(
                     min_cell_size=test_size,
                     max_cell_size=test_size
                 )
-                
-                # return_ranked_list computes Ewald sums. By keeping test_size small, 
-                # the pool of structures remains tiny, making this instant.
                 ordered_list = est.apply_transformation(disordered_struct, return_ranked_list=3)
-                
+
                 if ordered_list:
-                    # Success! We found the smallest valid ordered cell. Stop here.
-                    return [d['structure'] for d in ordered_list]
+                    return pack([d['structure'] for d in ordered_list], 'enumlib')
             except Exception:
-                # Enumlib throws an error if this test_size doesn't yield whole integer atoms
+                # Enumlib throws an error if this test_size does not yield integer atom counts.
                 continue
-                
+
         print("[WARNING] Rigorous enumeration failed at all test sizes. Falling back.")
-        # --- Attempt 2: Manual Python Fallback ---
+
+        # Construct the ordering supercell exactly as the historical manual fallback did.
         try:
             min_fraction = 1.0
             for site in disordered_struct:
                 for occ in site.species.values():
-                    if occ < 0.999: min_fraction = min(min_fraction, occ)
-            
-            if min_fraction > 0.99: return [disordered_struct]
+                    if occ < 0.999:
+                        min_fraction = min(min_fraction, occ)
+
+            if min_fraction > 0.99:
+                return pack([disordered_struct], 'already_ordered')
 
             expansion = int(round(1.0 / min_fraction))
-            expansion = min(expansion, 8) 
-            
+            expansion = min(expansion, 8)
+
             scaling_matrix = [expansion, 1, 1]
-            if expansion == 4: scaling_matrix = [2, 2, 1]
-            elif expansion >= 8: scaling_matrix = [2, 2, 2]
-            
+            if expansion == 4:
+                scaling_matrix = [2, 2, 1]
+            elif expansion >= 8:
+                scaling_matrix = [2, 2, 2]
+
             s_super = disordered_struct.copy()
             s_super.make_supercell(scaling_matrix)
-            
-            s_ordered = s_super.copy()
-            
+
+            labels_super = None
+            if sublattice_labels is not None and len(sublattice_labels) == disordered_struct.num_sites:
+                n_images = int(np.prod(scaling_matrix))
+                labels_super = []
+                for label in sublattice_labels:
+                    labels_super.extend([label] * n_images)
+                if len(labels_super) != s_super.num_sites:
+                    labels_super = None
+
             site_groups = defaultdict(list)
             for i, site in enumerate(s_super):
-                comp_key = tuple(sorted([(el.symbol, occ) for el, occ in site.species.items()]))
-                site_groups[comp_key].append(i)
-                
-            for comp_key, indices in site_groups.items():
-                if len(comp_key) == 1: continue 
-                
+                comp_key = tuple(sorted((el.symbol, float(occ)) for el, occ in site.species.items()))
+                label = labels_super[i] if labels_super is not None else None
+                site_groups[(label, comp_key)].append(i)
+        except Exception as e:
+            print(f"[ERROR] Could not construct ordering supercell: {e}. Returning disordered structure.")
+            return pack([disordered_struct], 'disordered')
+
+        # --- Attempt 2: SQS ordering on the same supercell size as the manual fallback ---
+        if sqs:
+            try:
+                sqs_template = s_super.copy()
+                composition_entries = []
+
+                for (_label, comp_key), indices in site_groups.items():
+                    fractions = {el_sym: occ for el_sym, occ in comp_key}
+                    counts = self._integer_counts_from_fractions(fractions, len(indices))
+                    if sum(counts.values()) != len(indices):
+                        raise ValueError("SQS sublattice counts do not sum to the number of sites.")
+
+                    entry = {'sites': [int(i) for i in indices]}
+                    entry.update(counts)
+                    composition_entries.append(entry)
+
+                    # sqsgenerator requires an ordered input template. The placeholder species
+                    # is redistributed according to the composition entry above; explicit site
+                    # indices keep distinct parent sublattices isolated.
+                    placeholder = comp_key[0][0]
+                    for i in indices:
+                        sqs_template.replace(i, placeholder)
+
+                covered_sites = sorted(i for entry in composition_entries for i in entry['sites'])
+                if covered_sites != list(range(s_super.num_sites)):
+                    raise ValueError("SQS sublattice composition entries do not partition the ordering supercell.")
+
+                sqs_results = self._run_sqs_ordering(
+                    sqs_template,
+                    composition_entries,
+                    sqs_mode=sqs_mode,
+                    sqs_iterations=sqs_iterations,
+                    sqs_seed=sqs_seed,
+                    max_results=3,
+                )
+                return pack([struct for struct, _obj in sqs_results], 'sqs')
+            except Exception as e:
+                print(f"[WARNING] SQS ordering failed ({type(e).__name__}: {e}). Falling back to manual ordering.")
+
+        # --- Attempt 3: Manual Python Fallback ---
+        try:
+            s_ordered = s_super.copy()
+            for (_label, comp_key), indices in site_groups.items():
+                if len(comp_key) == 1:
+                    continue
+
                 n_sites = len(indices)
                 atom_pool = []
-                
                 for el_sym, occ in comp_key:
                     count = int(round(occ * n_sites))
                     atom_pool.extend([el_sym] * count)
-                
-                while len(atom_pool) < n_sites: atom_pool.append(atom_pool[0]) 
-                while len(atom_pool) > n_sites: atom_pool.pop()
-                
-                # --- SORT instead of SHUFFLE for better symmetry ---
-                atom_pool.sort() 
-                
+
+                while len(atom_pool) < n_sites:
+                    atom_pool.append(atom_pool[0])
+                while len(atom_pool) > n_sites:
+                    atom_pool.pop()
+
+                # SORT instead of SHUFFLE for better symmetry
+                atom_pool.sort()
                 for i, el_sym in zip(indices, atom_pool):
                     s_ordered.replace(i, el_sym)
-            
-            return [s_ordered]
+
+            return pack([s_ordered], 'manual')
 
         except Exception as e:
             print(f"[ERROR] Manual ordering failed: {e}. Returning disordered structure.")
-            return [disordered_struct]
-    
+            return pack([disordered_struct], 'disordered')
 
     def _scale_lattice(self, struct: Structure, return_min_distance: bool = False):
         """Scales lattice using average atomic radius. Handles disordered structures safely."""

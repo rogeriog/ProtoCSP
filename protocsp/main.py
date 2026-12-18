@@ -140,6 +140,7 @@ def write_generation_metadata(candidates: List[dict], args, generation_time: flo
             "sqs_mode": args.sqs_mode,
             "sqs_iterations": args.sqs_iterations,
             "sqs_seed": args.sqs_seed,
+            "allow_disordered": bool(getattr(args, 'allow_disordered', False)),
             "base_cif": args.base_cif,
             "site_map": getattr(args, 'site_map_parsed', getattr(args, 'site_map', None)),
             "check_symmetry": not getattr(args, 'skip_symmetry_analysis', False),
@@ -433,6 +434,10 @@ def print_advisories(candidates: List[dict]) -> None:
         ),
         'large_generated_supercell': 'large generated supercell: consider lowering --max-atoms or using --skip-symmetry-analysis for throughput',
         'missing_target_elements': 'missing target elements: the dopant is too dilute for this cell; increase --min-atoms',
+        'disordered_occupancy_output': (
+            'disordered occupancy output: partially occupied sites are not valid input for relaxation/DFT; '
+            'use them for analysis or as input to an ordering workflow'
+        ),
     }
     seen = []
     for entry in candidates:
@@ -466,6 +471,8 @@ def main():
     parser.add_argument('--sqs-mode', type=str, default='random', choices=['random', 'systematic', 'cluster'], help='SQS generation mode (default: random)')
     parser.add_argument('--sqs-iterations', type=int, default=100000, help='Iterations for SQS (default: 100000)')
     parser.add_argument('--sqs-seed', type=int, default=None, help='Optional RNG seed for deterministic SQS generation')
+    parser.add_argument('--allow-disordered', action='store_true',
+                        help='Allow fractional-occupancy disordered output from the doping path instead of ordering substitutions')
     parser.add_argument('--site-map', type=str, default=None,
                         help='JSON dopant-to-host assignment, e.g. \'{"Ni": "Fe"}\' or \'{"Te": {"Sb": 3, "I": 2}}\'')
 
@@ -560,6 +567,7 @@ def main():
         sqs_mode=args.sqs_mode,
         sqs_iterations=args.sqs_iterations,
         sqs_seed=args.sqs_seed,
+        output_disordered=args.allow_disordered,
         site_map=site_map,
     )
     generation_time = time.time() - start_time
