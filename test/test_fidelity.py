@@ -225,6 +225,9 @@ def test_parquet_lazy_hydration_and_anonymous_formula_conversion(tmp_path):
     entries = csp._get_entries("A")
     assert len(entries) == 2
     assert all("structure" not in e for e in entries)
+    base_entries, _ = csp._find_base_entries(Composition("Fe0.9Ni0.1"), num_bases=1)
+    assert base_entries and isinstance(base_entries[0].get("structure"), Structure)
+
     cands = csp.generate("Fe", top_k=2)
     assert [c["id"] for c in cands] == ["fe0", "fe1"]
     assert cands[0]["energy_per_atom"] == pytest.approx(-4.0)

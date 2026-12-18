@@ -1419,7 +1419,7 @@ class ProtoCSP:
                         min_rmsd = rmsd
                         best_elements = list(amounts.keys())
                         best_mass_coverage = current_coverage
-                        best_entry = prototypes_to_check[0][0]
+                        best_entry = prototypes_to_check[0][1].copy()
 
                         try:
                             # Get the hydrated structure we just checked
@@ -1524,7 +1524,7 @@ class ProtoCSP:
                         # Collect the top N valid entries
                         best_entries = []
                         for entry_dict, hydrated_dict in prototypes_to_check[:num_bases]:
-                            entry = entry_dict.copy()
+                            entry = hydrated_dict.copy()
                             try:
                                 sga = SpacegroupAnalyzer(hydrated_dict['structure'], symprec=0.1)
                                 entry['parent_space_group'] = sga.get_space_group_symbol()
