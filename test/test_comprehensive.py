@@ -15,17 +15,18 @@ import os
 import sys
 import subprocess
 import time
-import re
 from pathlib import Path
 
 import pytest
 
-# Integration suite requiring the real LeMat parquet database
-# (lemat_formula_indexed/), which is not part of the repository. Without it
-# these tests would pass vacuously, so skip the whole module honestly instead.
+# Integration suite requiring the real LeMat parquet database, which is not
+# part of the repository. Without it these tests would pass vacuously, so skip
+# the whole module honestly instead.
+from conftest import LEMAT_PARQUET, lemat_parquet_available
+
 pytestmark = pytest.mark.skipif(
-    not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_formula_indexed')),
-    reason="requires the lemat_formula_indexed database, not included in the repository",
+    not lemat_parquet_available(),
+    reason="requires the LeMat parquet database, not included in the repository",
 )
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -50,13 +51,18 @@ def analyze_failure(library_source, comp_str):
     try:
         target_comp = Composition(comp_str)
         
-        # Helper to check existence in Dict or Folder
+        # Helper to check existence in Dict or parquet database
         def check_exists(anon_form):
             if isinstance(library_source, dict):
                 return anon_form in library_source
-            elif isinstance(library_source, str) and os.path.isdir(library_source):
-                clean_name = re.sub(r'[\\/*?:"<>|]', "", anon_form)
-                return os.path.exists(os.path.join(library_source, f"{clean_name}.json"))
+            elif isinstance(library_source, str):
+                import polars as pl
+                from protocsp.core import _pymatgen_to_lemat_anon
+                pattern = os.path.join(library_source, "*.parquet") if os.path.isdir(library_source) else library_source
+                n = pl.scan_parquet(pattern).filter(
+                    pl.col("chemical_formula_anonymous") == _pymatgen_to_lemat_anon(anon_form)
+                ).select(pl.len()).collect().item()
+                return n > 0
             return False
 
         # 1. Check Exact Match / Anonymized Formula
@@ -109,7 +115,7 @@ def test_simple_structures():
 
     test_compositions = ["NaCl", "Fe", "SrTiO3", "MgO", "GaAs"]
 
-    library_path = "lemat_formula_indexed"
+    library_path = LEMAT_PARQUET
     if not os.path.exists(library_path):
         print(f"Error: Database folder '{library_path}' not found.")
         return []
@@ -163,7 +169,7 @@ def test_simple_alloys():
 
     test_compositions = ["FeNi", "CuZn", "TiC", "NbN", "WC"]
 
-    library_path = "lemat_formula_indexed"
+    library_path = LEMAT_PARQUET
     pcsp = ProtoCSP(library_path)
     print("-" * 80)
 
@@ -220,7 +226,7 @@ def test_fractional_perovskites():
         "La0.5Ca0.5Mn0.8Fe0.2O3", "SrTi0.5Zr0.5O3", "Ba0.5Sr0.5TiO3"
     ]
 
-    library_path = "lemat_formula_indexed"
+    library_path = LEMAT_PARQUET
     pcsp = ProtoCSP(library_path)
     print("-" * 80)
 
@@ -270,7 +276,7 @@ def test_symmetrize_perovskite():
     print("=" * 80)
 
     comp = "La0.5Sr0.5MnO3"
-    library_path = "lemat_formula_indexed"
+    library_path = LEMAT_PARQUET
     pcsp = ProtoCSP(library_path)
     print("-" * 80)
 
@@ -334,7 +340,7 @@ def test_steel_compositions():
             main_script_path = os.path.join(parent_dir, "protocsp", "main.py")
             cmd = [
                 sys.executable, main_script_path, comp,
-                "--index", "lemat_formula_indexed",
+                "--index", LEMAT_PARQUET,
                 "--verbose",
                 "--output-dir", "test_outputs",
                 "--top-k", "3",
@@ -438,7 +444,7 @@ def test_mlip_workflow():
             main_script_path = os.path.join(parent_dir, "protocsp", "main.py")
             cmd = [
                 sys.executable, main_script_path, comp,
-                "--index", "lemat_formula_indexed",
+                "--index", LEMAT_PARQUET,
                 "--verbose",
                 "--output-dir", "test_outputs",
                 "--top-k", "2",

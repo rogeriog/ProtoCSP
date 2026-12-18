@@ -11,21 +11,15 @@ Updated to handle:
 
 import os
 import sys
-import json
-import csv
-import ast
 import re
-import gc
 import math
 import random
 import itertools
 import time
 import string
 from typing import Dict, List, Any, Optional, Tuple, Union
-import pandas as pd
 import polars as pl
 import numpy as np
-from tqdm import tqdm
 from collections import defaultdict
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer # Ensure this is imported
 try:
@@ -37,7 +31,6 @@ except ImportError:
     sys.exit(1)
 
 # Increase CSV field size limit
-csv.field_size_limit(10000000)
 
 
 # enumlib (enum.x) safeguards. Exhaustive ordering enumeration invokes external
@@ -100,24 +93,15 @@ class ProtoCSP:
         self.max_composition_mismatch = max_composition_mismatch
         self.MAX_ATOMS = 1200
         
-        self.is_folder_mode = False
         self.is_parquet_mode = False
         self.parquet_lf = None
         
         if isinstance(library_source, str):
-            # NEW: Detect Parquet mode
-            if "parquet" in library_source.lower() or library_source.endswith('.parquet'):
+            if os.path.isdir(library_source) or library_source.endswith('.parquet') or '*' in library_source:
                 self.is_parquet_mode = True
-                
-                # If a folder is provided, target all parquet files inside it
                 pattern = os.path.join(library_source, "*.parquet") if os.path.isdir(library_source) else library_source
                 self.parquet_lf = pl.scan_parquet(pattern)
                 print(f"[INFO] ProtoCSP initialized in Parquet Lazy-Scan mode: {pattern}")
-                
-            # Existing: Detect JSON Folder mode
-            elif os.path.isdir(library_source):
-                self.is_folder_mode = True
-                self._cache = {}
             else:
                 print(f"Warning: {library_source} is not a valid directory or parquet pattern.")
 
@@ -164,28 +148,8 @@ class ProtoCSP:
                 print(f"[ERROR] Parquet query failed for {anon_formula}: {e}")
                 return []
 
-        # --- 2. Existing: Memory Mode (Pickle) ---
-        if not getattr(self, 'is_folder_mode', False):
-            return self.library_source.get(anon_formula, [])
-        
-        # --- 3. Existing: Folder Mode (JSON) ---
-        if anon_formula in self._cache:
-            return self._cache[anon_formula]
-
-        clean_name = re.sub(r'[\\/*?:"<>|]', "", anon_formula)
-        json_path = os.path.join(self.library_source, f"{clean_name}.json")
-        
-        if not os.path.exists(json_path):
-            return []
-            
-        try:
-            with open(json_path, 'r') as f:
-                data = json.load(f)
-            self._cache[anon_formula] = data
-            return data
-        except Exception as e:
-            print(f"Error loading prototypes for {anon_formula}: {e}")
-            return []
+        # --- 2. Memory Mode (in-memory dict library) ---
+        return self.library_source.get(anon_formula, [])
 
     def _hydrate_entry(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -2415,91 +2379,4 @@ class ProtoCSP:
             return proto 
         return prototypes[0] if prototypes else None
 # Helper functions for data loading
-def clean_array_string(s: str) -> str:
-    if pd.isna(s): return "[]"
-    s = str(s)
-    s = re.sub(r'\)\s+array\(', '), array(', s)
-    s = s.replace("array(", "").replace(")", "")
-    s = s.replace("\n", ",").replace("\r", ",")
-    while ",," in s: s = s.replace(",,", ",")
-    s = re.sub(r',\s+,', ',', s)
-    return s
 
-def clean_species_string(s: str) -> str:
-    if pd.isna(s): return "[]"
-    s = str(s)
-    s = re.sub(r"'\s+'", "', '", s)
-    return s
-
-def reconstruct_structure(row: pd.Series) -> Optional[Dict[str, Any]]:
-    try:
-        lattice_str = clean_array_string(row.get('lattice_vectors', '[]'))
-        coords_str = clean_array_string(row.get('cartesian_site_positions', '[]'))
-        species_str = clean_species_string(row.get('species_at_sites', '[]'))
-        lattice_matrix = list(ast.literal_eval(lattice_str))
-        coords = list(ast.literal_eval(coords_str))
-        species = ast.literal_eval(species_str)
-        if lattice_matrix and coords and species:
-            struct = Structure(lattice=lattice_matrix, species=species, coords=coords, coords_are_cartesian=True)
-            total_energy = row.get('energy', None)
-            nsites = row.get('nsites', len(species))
-            e_per_atom = None
-            if total_energy is not None and nsites > 0:
-                e_per_atom = float(total_energy) / float(nsites)
-            
-            # The structure in this dict does NOT have properties attached.
-            # Metadata is in the dict keys.
-            return {
-                'structure': struct,
-                'id': row.get('immutable_id', None),
-                'reduced_formula': row.get('chemical_formula_reduced', struct.composition.reduced_formula),
-                'energy_per_atom': e_per_atom
-            }
-    except Exception: return None
-    return None
-
-def build_library_index(csv_dir: str, limit: Optional[int] = None) -> Dict[str, List[Dict[str, Any]]]:
-    print(f"Loading dataset from {csv_dir}...")
-    try:
-        csv_files = sorted([os.path.join(csv_dir, f) for f in os.listdir(csv_dir) if f.endswith('.csv')])
-    except FileNotFoundError:
-        print(f"Error: CSV directory '{csv_dir}' not found.")
-        sys.exit(1)
-    library_index = defaultdict(list)
-    total_processed = 0
-    print("Indexing structures by stoichiometry...")
-    for file_path in tqdm(csv_files, desc="Processing CSV files"):
-        try:
-            chunk_iter = pd.read_csv(file_path, on_bad_lines='warn', quoting=csv.QUOTE_MINIMAL, chunksize=2000)
-            for chunk in chunk_iter:
-                for idx, row in chunk.iterrows():
-                    try:
-                        entry = reconstruct_structure(row)
-                        if entry:
-                            struct = entry['structure']
-                            anon_formula = struct.composition.anonymized_formula
-                            library_index[anon_formula].append(entry)
-                            total_processed += 1
-                            if limit and total_processed >= limit: break
-                    except Exception: continue
-                if limit and total_processed >= limit: break
-            gc.collect()
-            if limit and total_processed >= limit: break
-        except Exception as e:
-            print(f"Error processing {file_path}: {e}")
-            continue
-    print(f"Index built! Found {len(library_index)} unique stoichiometries with {total_processed} structures.")
-    return library_index
-
-if __name__ == "__main__":
-    csv_dir = "../lemat_unique_csv_500_parts"
-
-    # Build index (this may take time for full dataset)
-    # library = build_library_index(csv_dir, limit=100)
-
-    # Initialize guesser
-    # guesser = ProtoCSP(library)
-
-    # Test with a composition
-    # candidates = guesser.guess("SrTiO3")
-    # print(f"Generated {len(candidates)} candidates for SrTiO3")

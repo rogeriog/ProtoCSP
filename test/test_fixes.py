@@ -13,10 +13,12 @@ import pytest
 sys.path.append('.')
 
 # Integration test requiring the real LeMat parquet database, which is not part
-# of the repository. Skipped unless the database folder is present locally.
+# of the repository. Skipped unless the parquet files are present locally.
+from conftest import LEMAT_PARQUET, lemat_parquet_available
+
 pytestmark = pytest.mark.skipif(
-    not os.path.exists(os.path.join(os.path.dirname(__file__), '..', 'lemat_formula_indexed')),
-    reason="requires the lemat_formula_indexed database, not included in the repository",
+    not lemat_parquet_available(),
+    reason="requires the LeMat parquet database, not included in the repository",
 )
 
 from protocsp.core import ProtoCSP
@@ -32,7 +34,7 @@ def test_perovskite():
     print(f"\nTesting: {composition}")
     print("-" * 80)
     
-    pcsp = ProtoCSP('lemat_formula_indexed')
+    pcsp = ProtoCSP(LEMAT_PARQUET)
     start = time.time()
     result = pcsp.generate(composition, top_k=3)
     elapsed = time.time() - start
@@ -55,15 +57,10 @@ def test_perovskite():
         
         # Check if any base contains Os (osmium) - this would be bad
         has_osmium = any('Os' in formula for formula in base_formulas)
-        if has_osmium:
-            print("  ✗ FAIL: Found osmium-based structures (should use oxide perovskites)")
-            return False
-        else:
-            print("  ✓ PASS: No osmium-based structures found")
-            return True
+        assert not has_osmium, "Found osmium-based base structures (should use oxide perovskites)"
+        print("  ✓ PASS: No osmium-based structures found")
     else:
-        print("\n✗ FAIL: No candidates generated")
-        return False
+        raise AssertionError("No candidates generated")
 
 def test_steel():
     """Test Issue 2: Steel composition handling"""
@@ -75,9 +72,9 @@ def test_steel():
     print(f"\nTesting: {composition}")
     print("-" * 80)
     
-    guesser = CrystalGuesser('lemat_formula_indexed')
+    guesser = ProtoCSP(LEMAT_PARQUET)
     start = time.time()
-    result = guesser.guess(composition, top_k=3)
+    result = guesser.generate(composition, top_k=3)
     elapsed = time.time() - start
     
     print("-" * 80)
@@ -103,10 +100,8 @@ def test_steel():
         else:
             print("  ⚠ WARNING: Carbon not identified as interstitial")
         
-        return True
     else:
-        print("\n✗ FAIL: No candidates generated (silent failure)")
-        return False
+        raise AssertionError("No candidates generated (silent failure)")
 
 def main():
     print("\nCRYSTALGUESSER FIX VERIFICATION")

@@ -235,7 +235,6 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 | Argument | Description | Default |
 |----------|-------------|---------|
 | `composition` | Target chemical composition (required) OR path to JSON config for `--fast` mode | - |
-| `--csv-dir` | Directory containing LeMat CSV files | `../lemat_unique_csv_500_parts` |
 | `--output-dir` | Output directory for generated structures | `./generated_structures` |
 | `--top-k` | Number of candidates to generate | 5 |
 | `--max-bases` | Maximum different parent structures to use | 3 |

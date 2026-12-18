@@ -4,8 +4,7 @@ lemat_database_scripts/lemat_id_index.pkl
 __pycache__
 .pytest_cache/
 
-## LeMat indexed database (large, download separately)
-lemat_formula_indexed/
+## LeMat database (large, download separately)
 lemat_parquet_files/
 
 ## Generation output directories
