@@ -208,6 +208,8 @@ class ProtoCSP:
 
         # --- MANUAL BASE STRUCTURE HANDLING ---
         if manual_base_struct is not None:
+            manual_base_struct = manual_base_struct.copy()
+            manual_base_struct.remove_oxidation_states()
             print(f"[DEBUG] Strategy: Bypassing database to use manual base structure...")
             try:
                 sga = SpacegroupAnalyzer(manual_base_struct, symprec=0.1)
@@ -298,7 +300,7 @@ class ProtoCSP:
                         guesses.extend(candidates)
                     
                 except Exception as e:
-                    print(f"[DEBUG] Manual Doping failed on iter {i}: {e}")
+                    print(f"[WARNING] Manual Doping failed on iter {i}: {e}")
                     
             if guesses:
                 print(f"[DEBUG] Successfully generated {len(guesses)} structures from manual base.")
@@ -431,7 +433,7 @@ class ProtoCSP:
                             doped_guesses.extend(candidates_list)
                         # --------------------
                     except Exception as e:
-                        print(f"[DEBUG] Doping failed on iter {i} for {base_id}: {e}")
+                        print(f"[WARNING] Doping failed on iter {i} for {base_id}: {e}")
                         continue
 
             if doped_guesses:
@@ -585,28 +587,26 @@ class ProtoCSP:
         base_struct = base_entry['structure']
         
         # 1. Base Structure Transmutation
-        major_comp = Composition({e: 1.0 for e in major_elements}) 
-        
         base_elements = sorted(base_struct.composition.elements, key=lambda e: e.X)
         major_elements_sorted = sorted(major_elements, key=lambda e: e.X)
-        
         species_map = {}
         
         print(f"[DEBUG] Doping: Mapping Target Major {major_elements_sorted} -> Base Sites {base_elements}")
 
         if len(base_elements) == len(major_elements_sorted):
             species_map = {p: t for p, t in zip(base_elements, major_elements_sorted)}
+        elif len(base_elements) == 1:
+            target_amounts = target_comp.get_el_amt_dict()
+            target_majors = [el for el in major_elements_sorted if target_amounts.get(getattr(el, 'symbol', str(el)), 0) > 0]
+            primary = max(target_majors or major_elements_sorted,
+                          key=lambda el: target_amounts.get(getattr(el, 'symbol', str(el)), 0.0))
+            print(f"[DEBUG] Doping: Single-site base mapped to majority element {primary.symbol}.")
+            species_map = {base_elements[0]: primary}
         else:
-            # Bucket Fill for Alloys (e.g. Base=Fe, Target=[Fe, Mn, Cr])
-            if len(base_elements) == 1:
-                print(f"[DEBUG] Doping: Detected Single-Site Base (e.g. Metal). Mixing all major elements on site.")
-                target_mix = {el: 1.0/len(major_elements_sorted) for el in major_elements_sorted}
-                species_map = {base_elements[0]: target_mix}
-            else:
-                print(f"[DEBUG] Doping: Complex mismatch. Attempting naive mapping.")
-                for i, base_el in enumerate(base_elements):
-                    if i < len(major_elements_sorted):
-                        species_map[base_el] = major_elements_sorted[i]
+            print(f"[DEBUG] Doping: Complex mismatch. Attempting naive mapping.")
+            for i, base_el in enumerate(base_elements):
+                if i < len(major_elements_sorted):
+                    species_map[base_el] = major_elements_sorted[i]
         
         try:
             transmuted_base = base_struct.copy()
@@ -615,24 +615,55 @@ class ProtoCSP:
             print(f"[DEBUG] Doping: Transmutation failed.")
             return None
 
-        # 2. Scaling Logic
+        def majority_species(site):
+            if len(site.species) == 1:
+                return next(iter(site.species))
+            return max(site.species, key=site.species.get)
+
+        host_elements = sorted(transmuted_base.composition.elements, key=lambda e: e.X)
+        hosts_by_symbol = {getattr(h, 'symbol', str(h)): h for h in host_elements}
+        host_radii = [float(e.atomic_radius) for e in host_elements if e.atomic_radius]
+        host_radius = float(np.mean(host_radii)) if host_radii else 1.5
+
+        def is_interstitial_element(dopant):
+            if dopant.symbol in hosts_by_symbol:
+                return False
+            assignment = (site_map or {}).get(dopant.symbol)
+            if isinstance(assignment, str) and assignment in hosts_by_symbol:
+                return False
+            if isinstance(assignment, dict) and all(s in hosts_by_symbol for s in assignment):
+                return False
+            if any(getattr(h, 'group', -1) == getattr(dopant, 'group', -2) for h in host_elements):
+                return False
+            d_radius = float(dopant.atomic_radius or host_radius)
+            return d_radius / host_radius < 0.65
+
         total_atoms_target = sum(target_comp.values())
         fractions = {e: target_comp.get(e)/total_atoms_target for e in target_comp.elements}
-        
-        valid_fractions = [f for f in fractions.values() if f > 0]
+        interstitial_elements = {e for e in target_comp.elements if is_interstitial_element(e)}
+        f_int = sum(fractions[e] for e in interstitial_elements)
+        if f_int >= 1.0:
+            interstitial_elements = set()
+            f_int = 0.0
+        lattice_scale = 1.0 - f_int
+        lattice_fractions = {e: fractions[e] / lattice_scale for e in target_comp.elements}
+        lattice_elements = [e for e in target_comp.elements if e not in interstitial_elements]
+
+        # 2. Scaling Logic. Interstitials are counted relative to the final lattice-site
+        # population, so use lattice-normalized fractions throughout.
+        valid_fractions = [f for f in lattice_fractions.values() if f > 0]
         min_fraction = min(valid_fractions) if valid_fractions else 1.0
         needed_atoms = int(math.ceil(1.0 / min_fraction))
         target_cluster_size = max(needed_atoms, min_atoms) 
         target_cluster_size = min(target_cluster_size, self.MAX_ATOMS)
         
         current_size = transmuted_base.num_sites
-        # A split element must also give an integer count on each sublattice it occupies
-        pieces = dict(fractions)
+        pieces = dict(lattice_fractions)
         for el in target_comp.elements:
             split = (site_map or {}).get(el.symbol)
             if isinstance(split, dict):
                 total_w = sum(split.values())
-                pieces.update({(el, h): fractions[el] * w / total_w for h, w in split.items()})
+                pieces.update({(el, h): lattice_fractions[el] * w / total_w for h, w in split.items()})
         commensurate = None if randomize_scaling else self._commensurate_scaling(
             transmuted_base, pieces, target_cluster_size)
 
@@ -655,9 +686,7 @@ class ProtoCSP:
                 elif min_idx == 1: scale_b += 1
                 else: scale_c += 1
                 
-            # Randomize scaling if the flag is passed
             if randomize_scaling:
-                # Randomly add 0 or 1 to each dimension to create varying cell shapes
                 scale_a += random.randint(0, 1)
                 scale_b += random.randint(0, 1)
                 scale_c += random.randint(0, 1)
@@ -666,16 +695,12 @@ class ProtoCSP:
         else:
             scaling_matrix = [1, 1, 1]
             
-        print(f"[DEBUG] Doping: Scaling base {scaling_matrix} to approx {target_cluster_size} atoms.")
+        print(f"[DEBUG] Doping: Scaling base {scaling_matrix} to approx {target_cluster_size} lattice atoms.")
         
         supercell = transmuted_base.copy()
         supercell.make_supercell(scaling_matrix)
 
-        # --- EXACT MATCH BYPASS ---
-        host_elements = set(major_elements)
-        dopants = [e for e in target_comp.elements if e not in host_elements]
-        
-        if not dopants and supercell.composition.reduced_composition == target_comp.reduced_composition:
+        if supercell.composition.reduced_composition == target_comp.reduced_composition:
             print("[DEBUG] Exact composition match detected. Bypassing targeted substitution.")
             return [{
                 'structure': supercell,
@@ -689,83 +714,90 @@ class ProtoCSP:
         
         # 3. Targeted Doping & Substitution Logic
         total_sites = supercell.num_sites
-        goal_counts = {e: int(round(fractions[e] * total_sites)) for e in target_comp.elements}
+        goal_counts = {e: int(round(lattice_fractions[e] * total_sites)) for e in target_comp.elements}
         
-        # Balance rounding errors to ensure exact site count
-        current_sum = sum(goal_counts.values())
-        diff = total_sites - current_sum 
-        most_abundant = max(fractions, key=fractions.get)
-        if most_abundant in host_elements:
+        lattice_goal_sum = sum(goal_counts[e] for e in lattice_elements)
+        diff = total_sites - lattice_goal_sum
+        if diff and lattice_elements:
+            most_abundant = max(lattice_elements, key=lambda e: lattice_fractions[e])
             goal_counts[most_abundant] += diff
-        else:
-            for h in host_elements: 
-                goal_counts[h] = goal_counts.get(h, 0) + diff
-                break
 
-        # Calculate how many of each host are currently in the supercell
-        current_counts = {el: 0 for el in host_elements}
-        for site in supercell:
-            current_counts[site.specie] += 1
-            
-        excess_hosts = {el: current_counts[el] - goal_counts.get(el, 0) for el in host_elements if current_counts[el] > goal_counts.get(el, 0)}
+        site_hosts = [majority_species(site) for site in supercell]
+        host_totals = {h: 0 for h in host_elements}
+        exact_counts = {e: 0 for e in target_comp.elements}
+        target_by_symbol = {e.symbol: e for e in target_comp.elements}
+        target_objects = set(target_comp.elements)
+        for host in site_hosts:
+            host_totals[host] = host_totals.get(host, 0) + 1
+            if host in target_objects:
+                exact_counts[host] += 1
 
-        # 4. Radii and Chemical Similarity Check
-        host_radii = [e.atomic_radius for e in host_elements if e.atomic_radius]
-        host_radius = np.mean(host_radii) if host_radii else 1.5
-        
+        # Sites already occupied by the right ordered element are not available for
+        # substitution. Oxidation-decorated species are not exact target elements, so
+        # those sites remain available and are rewritten as ordered Elements.
+        excess_hosts = {}
+        for host in host_elements:
+            total = host_totals.get(host, 0)
+            target_el = target_by_symbol.get(getattr(host, 'symbol', str(host)))
+            correct = 0
+            if target_el is not None and host == target_el:
+                correct = min(total, goal_counts.get(target_el, 0))
+            excess = total - correct
+            if excess > 0:
+                excess_hosts[host] = excess
+
         substitution_tasks = []
         interstitial_tasks = []
-        
-        for dopant in dopants:
-            count = goal_counts.get(dopant, 0)
-            if count == 0: continue
-            
-            d_radius = dopant.atomic_radius or host_radius
-            ratio = d_radius / host_radius
+
+        def positive_excess_hosts():
+            return [h for h in host_elements if excess_hosts.get(h, 0) > 0]
+
+        for dopant in target_comp.elements:
+            count = goal_counts.get(dopant, 0) - exact_counts.get(dopant, 0)
+            if count <= 0:
+                continue
+            if dopant in interstitial_elements:
+                d_radius = float(dopant.atomic_radius or host_radius)
+                print(f"[DEBUG] Doping: Element {dopant.symbol} (r={d_radius:.3f} Å) is INTERSTITIAL (Ratio: {d_radius / host_radius:.2f})")
+                interstitial_tasks.extend([dopant] * count)
+                continue
 
             split = (site_map or {}).get(dopant.symbol)
-            hosts_by_symbol = {getattr(h, 'symbol', str(h)): h for h in host_elements}
             if isinstance(split, dict) and all(s in hosts_by_symbol for s in split):
                 total_w = sum(split.values())
                 left = count
                 for j, (sym, w) in enumerate(split.items()):
                     n = left if j == len(split) - 1 else int(round(count * w / total_w))
                     left -= n
+                    if n <= 0:
+                        continue
                     host = hosts_by_symbol[sym]
                     excess_hosts[host] = excess_hosts.get(host, 0) - n
                     substitution_tasks.append((dopant, host, n))
                     print(f"[DEBUG] Doping: {n} {dopant.symbol} -> {sym} (split site_map).")
                 continue
 
-            # Priority 0: explicit site assignment from the caller
-            forced = [h for h in host_elements if site_map and dopant.symbol in site_map
-                      and getattr(h, 'symbol', str(h)) == site_map[dopant.symbol]]
-            # Priority 1: Check for same periodic group
-            same_group_hosts = [h for h in excess_hosts.keys() if getattr(h, 'group', -1) == getattr(dopant, 'group', -2)]
+            forced = [h for h in host_elements if isinstance(split, str) and split == getattr(h, 'symbol', str(h))]
+            available = positive_excess_hosts()
+            same_group_hosts = [h for h in available if getattr(h, 'group', -1) == getattr(dopant, 'group', -2)]
             
             if forced:
                 target_host = forced[0]
-                is_subst = True
                 excess_hosts.setdefault(target_host, 0)
                 print(f"[DEBUG] Doping: {dopant.symbol} -> {target_host} (site_map).")
             elif same_group_hosts:
                 target_host = same_group_hosts[0]
-                is_subst = True
                 print(f"[DEBUG] Doping: {dopant.symbol} shares a group with {target_host.symbol}. Forcing SUBSTITUTIONAL.")
-            elif ratio < 0.65:
-                is_subst = False
-                print(f"[DEBUG] Doping: Element {dopant.symbol} (r={d_radius:.3f} Å) is INTERSTITIAL (Ratio: {ratio:.2f})")
-            else:
-                is_subst = True
-                # Fallback: Substitute the host with the closest electronegativity
-                target_host = min(excess_hosts.keys(), key=lambda h: abs(h.X - dopant.X))
+            elif available:
+                target_host = min(available, key=lambda h: abs(h.X - dopant.X))
                 print(f"[DEBUG] Doping: Element {dopant.symbol} is SUBSTITUTIONAL. Target: {target_host.symbol} (closest electronegativity).")
-
-            if is_subst:
-                excess_hosts[target_host] -= count
-                substitution_tasks.append((dopant, target_host, count))
             else:
-                interstitial_tasks.extend([dopant] * count)
+                target_host = min(host_elements, key=lambda h: abs(h.X - dopant.X))
+                excess_hosts.setdefault(target_host, 0)
+                print(f"[WARNING] No excess host sites remain for {dopant.symbol}; using {target_host.symbol} as a fallback.")
+
+            excess_hosts[target_host] -= count
+            substitution_tasks.append((dopant, target_host, count))
 
         # 5. Targeted Substitution (Symmetrized, SQS, or Farthest-Point)
         if substitution_tasks:
@@ -1011,12 +1043,12 @@ class ProtoCSP:
                     # ALWAYS START WITH A FRESH COPY OF THE PRISTINE SUPERCELL
                     current_supercell = supercell.copy()
                     dist_matrix = current_supercell.distance_matrix
+                    replaced_sites = set()
                     
                     for dopant, host, count in substitution_tasks:
-                        # Safely identify candidate sites
                         candidate_sites = [
-                            i for i, site in enumerate(current_supercell) 
-                            if max(site.species, key=site.species.get) == host
+                            i for i, site_host in enumerate(site_hosts)
+                            if site_host == host and i not in replaced_sites
                         ]
 
                         # INTENTIONAL pseudo-randomness for MLIP diversity:
@@ -1043,6 +1075,7 @@ class ProtoCSP:
                                 
                             current_supercell.replace(chosen_site, dopant)
                             placed_sites.append(chosen_site)
+                            replaced_sites.add(chosen_site)
                             cand_mask[chosen_site] = False
                             np.minimum(min_dists, dist_matrix[:, chosen_site], out=min_dists)        
 
