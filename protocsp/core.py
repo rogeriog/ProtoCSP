@@ -40,6 +40,18 @@ except ImportError:
 csv.field_size_limit(10000000)
 
 
+# enumlib (enum.x) safeguards. Exhaustive ordering enumeration invokes external
+# Fortran binaries that can hang indefinitely on large configuration spaces and
+# write one file per symmetrically distinct structure; if the process is killed
+# mid-run the scratch directory is never cleaned up, which is how enumlib ends up
+# leaving millions of files behind. Every invocation therefore carries a timeout
+# (minutes), and implicit/default paths additionally cap the raw configuration
+# count (before symmetry reduction) and skip enumeration entirely beyond it.
+ENUMLIB_TIMEOUT_MINUTES = 2.0            # grouping ordering: implicit, high-throughput default path
+ENUMLIB_SYMMETRIZE_TIMEOUT_MINUTES = 5.0  # --symmetrize doping: explicit opt-in, larger budget acceptable
+ENUMLIB_GROUPING_MAX_RAW_CONFIGS = 20_000
+
+
 def _pymatgen_to_lemat_anon(anon: str) -> str:
     """Convert pymatgen anonymized formula to LeMat parquet format.
 
@@ -747,7 +759,24 @@ class ProtoCSP:
     def _run_sqs_ordering(self, template_struct: Structure, composition: Union[Dict[str, int], List[Dict[str, Any]]],
                           sqs_mode: str = 'random', sqs_iterations: int = 100000,
                           sqs_seed: Optional[int] = None, max_results: int = 1) -> List[Tuple[Structure, float]]:
-        """Run sqsgenerator on an ordered template and return unique ``(structure, objective)`` pairs."""
+        """Run sqsgenerator on an ordered template and return unique ``(structure, objective)`` pairs.
+
+        SQS (special quasirandom structures) optimize atomic arrangements so that
+        short-range pair correlations mimic those of an ideal random solid solution
+        within a small periodic cell. This is physically meaningful only when the
+        target material really is a disordered alloy; SQS is not a substitute for
+        exhaustive ordering enumeration (enumlib), which finds ordered ground-state
+        approximants instead. The objective value measures deviation from ideal
+        random correlations -- zero is perfect, and small cells often cannot reach it.
+
+        Caveats of the conda-forge 0.4.9 pre-release this is tested against: the
+        documented seed is silently ignored in random iteration mode, so seeded
+        determinism is instead provided by deterministic template initialization
+        plus bounded systematic traversal for small permutation spaces; multi-
+        sublattice compositions must use the list-of-dicts form and are run in
+        'split' sublattice mode, with untouched host sublattices pinned through
+        explicit identity entries.
+        """
         import hashlib
         from sqsgenerator import parse_config, optimize, to_pymatgen
 
@@ -898,6 +927,25 @@ class ProtoCSP:
                                   site_map: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
         """
         Generates doped supercell. Handles 1->N element mapping (Solid Solution Base).
+
+        Ordering of the mixed (substituted) sublattices is controlled by mutually
+        exclusive options that produce physically different objects:
+
+        - ``symmetrize``: enumlib enumeration per host sublattice, ranked by Ewald
+          energy. Exhaustive and deterministic; yields ordered ground-state-like
+          arrangements. Combinatorially explosive, so it is capped upfront
+          (MAX_COMBINATIONS raw configurations) and time-bounded
+          (ENUMLIB_SYMMETRIZE_TIMEOUT_MINUTES).
+        - ``sqs``: sqsgenerator quasirandom ordering. Models a random solid
+          solution's short-range correlations; appropriate only for disordered
+          alloys. Iteration budget via ``sqs_iterations``.
+        - neither: Farthest-Point Sampling spreads dopants as far apart as possible.
+          Fast and deterministic, but neither ordered nor random -- it is an
+          artificially anti-clustered arrangement and should be read as such.
+        - ``output_disordered``: skips ordering entirely and writes fractional site
+          occupancies matching the target composition exactly. Partially occupied
+          sites are not valid input for relaxation or DFT; use for statistics,
+          featurization, or as input to external ordering workflows.
         """
         base_struct = base_entry['structure']
         
@@ -1197,7 +1245,8 @@ class ProtoCSP:
                 self._debug(f"[DEBUG] Doping: Applying sequential symmetry-preserving enumeration (symmetrize=True)...")
                 
                 # --- UPFRONT COMBINATORIAL CHECK ---
-                # Impede it to hang for minutes/hours.
+                # Skip enumeration when the raw configuration count is explosive;
+                # the timeout passed to EnumerateStructureTransformation bounds the rest.
                 MAX_COMBINATIONS = 200_000 
                 space_too_large = False
                 
@@ -1266,7 +1315,8 @@ class ProtoCSP:
                                     disordered_step.replace(site_idx, mix_dict)
 
                                 # 4. Enumerate this specific sublattice
-                                est = EnumerateStructureTransformation(max_cell_size=1, min_cell_size=1)
+                                est = EnumerateStructureTransformation(max_cell_size=1, min_cell_size=1,
+                                                                       timeout=ENUMLIB_SYMMETRIZE_TIMEOUT_MINUTES)
                                 ordered_list = est.apply_transformation(disordered_step, return_ranked_list=beam_width)
 
                                 if ordered_list:
@@ -2005,12 +2055,68 @@ class ProtoCSP:
         return [x[1] for x in scored_entries]
         
     
+    @staticmethod
+    def _estimate_log_enumlib_configurations(disordered_struct: Structure, cell_size: int) -> float:
+        """Estimate the log of the raw ordering-configuration count enumlib would face.
+
+        enumlib groups sites by their species/occupancy signature and enumerates
+        arrangements independently within each group, so the raw count (before
+        symmetry reduction) is the product over mixed groups of the multinomial
+        coefficient n! / prod(counts!), with n scaling linearly with cell size.
+        Pure single-species groups contribute a factor of 1. Computed in log space
+        because the counts overflow machine integers almost immediately.
+        """
+        groups = {}
+        for site in disordered_struct:
+            if len(site.species) <= 1:
+                continue
+            key = tuple(sorted((el.symbol, round(float(occ), 6)) for el, occ in site.species.items()))
+            groups.setdefault(key, []).append(site.species)
+        total_log = 0.0
+        for key, species_list in groups.items():
+            n = len(species_list) * cell_size
+            log_multinomial = math.lgamma(n + 1)
+            for occ in species_list[0].values():
+                log_multinomial -= math.lgamma(float(occ) * n + 1)
+            total_log += log_multinomial
+        return total_log
+
     def _order_disordered_structure(self, disordered_struct: Structure,
                                     sqs: bool = False, sqs_mode: str = 'random',
                                     sqs_iterations: int = 100000, sqs_seed: Optional[int] = None,
                                     sublattice_labels: Optional[List[str]] = None,
                                     return_method: bool = False):
-        """Order a disordered structure, preferring enumlib, then SQS, then a manual fallback."""
+        """Order a disordered (fractional-occupancy) structure into an ordered supercell.
+
+        Ordering methods solve different physical problems; the precedence here is
+        deliberate and should not be casually reordered:
+
+        1. enumlib enumeration (always tried first): exhaustive, deterministic
+           enumeration of all symmetrically distinct arrangements, ranked by
+           point-charge electrostatic (Ewald) energy. Produces *ordered* structures
+           -- ground-state approximants, typically the highest-symmetry arrangement
+           compatible with the composition. Appropriate for prototype/ground-state
+           searches, which is ProtoCSP's purpose, and deterministic, which matters
+           for reproducibility. Its cost grows combinatorially with cell size and
+           mixed-species count, so it is bounded by ENUMLIB_GROUPING_MAX_RAW_CONFIGS
+           and ENUMLIB_TIMEOUT_MINUTES: without those guards enum.x can hang for
+           hours or write millions of structure files (and if killed mid-run, its
+           scratch directory is never cleaned up).
+        2. SQS ordering (only when ``sqs=True`` and enumlib failed): special
+           quasirandom structures approximate the short-range pair correlations of a
+           *random* solid solution inside a small periodic cell. This is a different
+           physical object, not a cheaper enumeration: it is the right approximant
+           only when the real material is a disordered alloy, which is why it is
+           opt-in rather than default.
+        3. Manual fallback: deterministic sorted-species arrangement with no physical
+           optimality criterion at all. A placeholder ordering used only when both
+           methods above fail or are unavailable; symmetric enough to be usable but
+           physically arbitrary.
+
+        None of these methods validate the result against experiment. Which method
+        produced a candidate is recorded in its method string (``enumlib``/``sqs``/
+        ``manual``/``disordered``) via ``return_method``.
+        """
         def pack(structures, method):
             return (structures, method) if return_method else structures
 
@@ -2020,17 +2126,27 @@ class ProtoCSP:
         # --- Attempt 1: Rigorous Enumeration ---
         # Try finding the smallest possible supercell that satisfies the fractions.
         for test_size in range(1, max_multiplier + 1):
+            # The configuration count only grows with cell size, so once it exceeds
+            # the cap there is no point trying larger multipliers.
+            log_configs = self._estimate_log_enumlib_configurations(disordered_struct, test_size)
+            if log_configs > math.log(ENUMLIB_GROUPING_MAX_RAW_CONFIGS):
+                print(f"[WARNING] Ordering space too large for exhaustive enumeration at cell size {test_size} "
+                      f"(~10^{int(log_configs / math.log(10)):,} raw configurations > {ENUMLIB_GROUPING_MAX_RAW_CONFIGS:,} cap). "
+                      f"Skipping enumlib.")
+                break
             try:
                 est = EnumerateStructureTransformation(
                     min_cell_size=test_size,
-                    max_cell_size=test_size
+                    max_cell_size=test_size,
+                    timeout=ENUMLIB_TIMEOUT_MINUTES
                 )
                 ordered_list = est.apply_transformation(disordered_struct, return_ranked_list=3)
 
                 if ordered_list:
                     return pack([d['structure'] for d in ordered_list], 'enumlib')
             except Exception:
-                # Enumlib throws an error if this test_size does not yield integer atom counts.
+                # Enumlib throws an error if this test_size does not yield integer atom counts,
+                # when enum.x times out, or when the binaries are missing entirely.
                 continue
 
         print("[WARNING] Rigorous enumeration failed at all test sizes. Falling back.")
