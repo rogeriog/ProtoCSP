@@ -257,11 +257,8 @@ def test_parquet_lazy_hydration_and_anonymous_formula_conversion(tmp_path):
 
 
 def test_cli_smoke_writes_generation_metadata(tmp_path):
-    struct = fe_bcc()
-    lib = {"A": [entry(struct, "fe", -8.0)]}
-    index = tmp_path / "library.pkl"
-    with open(index, "wb") as f:
-        pickle.dump(lib, f)
+    index = tmp_path / "library.parquet"
+    write_fe_parquet(index)
     outdir = tmp_path / "out"
     result = subprocess.run(
         [PYTHON, os.path.join(ROOT, "protocsp", "main.py"), "Fe", "--index", str(index),
@@ -276,7 +273,7 @@ def test_cli_smoke_writes_generation_metadata(tmp_path):
     assert metadata["candidates"]
     cand = metadata["candidates"][0]
     assert cand["fidelity"]["composition_exact"] is True
-    assert cand["database_energy_per_atom_eV"] == pytest.approx(-8.0)
+    assert cand["database_energy_per_atom_eV"] == pytest.approx(-4.0)
     assert cand["total_energy_per_atom_eV"] is None
 
 

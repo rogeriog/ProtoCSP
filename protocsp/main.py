@@ -9,14 +9,11 @@ Usage (Fast Tensor Mode):
     python main.py [options] <config.json> --fast
 
 Options:
-    --csv-dir DIR       Directory containing LeMat CSV parts (legacy fallback, default: ../lemat_unique_csv_500_parts)
     --output-dir DIR    Directory to save generated structures (default: ./generated_structures)
-    --limit LIMIT       Limit number of structures to load for testing (only used if rebuilding index)
     --top-k K           Number of top candidates to generate (default: 5)
     --save-cif          Save generated structures as CIF files
     --verbose           Print detailed progress information
-    --index PATH        Path to LeMat parquet files/folder or pickle index (default: lemat_parquet_files/unique_pbe/)
-    --force-rebuild     Force rebuilding a pickle index from CSVs (ignored if using parquet mode)
+    --index PATH        Path to LeMat parquet folder, parquet file, or glob pattern (default: lemat_parquet_files/unique_pbe/)
     --fast              Use fast tensor generation pipeline (requires JSON config file)
 """
 
@@ -26,7 +23,6 @@ import argparse
 import time
 from pathlib import Path
 from typing import List
-import pickle
 import json
 from pymatgen.io.ase import AseAtomsAdaptor
 
@@ -38,14 +34,14 @@ except ImportError:
 
 try:
     from . import __version__
-    from .core import ProtoCSP, build_library_index
+    from .core import ProtoCSP
     from .tensor_generator import TensorGenerator, run_fast_pipeline
 except ImportError:
     try:
         from protocsp import __version__
     except ImportError:
         __version__ = "unknown"
-    from core import ProtoCSP, build_library_index
+    from core import ProtoCSP
     from tensor_generator import TensorGenerator, run_fast_pipeline
 
 
@@ -472,9 +468,7 @@ def main():
     parser = argparse.ArgumentParser(description='ProtoCSP')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('composition', help='Chemical composition')
-    parser.add_argument('--csv-dir', default='../lemat_unique_csv_500_parts', help='Directory containing LeMat CSV parts (legacy fallback)')
     parser.add_argument('--output-dir', default='./generated_structures', help='Output Directory')
-    parser.add_argument('--limit', type=int, default=None)
     parser.add_argument('--top-k', type=int, default=5)
     parser.add_argument('--max-bases', type=int, default=3, help='Maximum number of different parent structures to use')
     parser.add_argument('--base-cif', type=str, default=None, help='Path to a manual CIF file to use as the structural base.')
@@ -501,8 +495,7 @@ def main():
     parser.add_argument('--save-cif', action='store_true')
     parser.add_argument('--skip-symmetry-analysis', action='store_true', help='Skip spglib symmetry analysis for faster high-throughput generation')
     parser.add_argument('--verbose', action='store_true')
-    parser.add_argument('--index', default='lemat_parquet_files/unique_pbe/', help='Path to LeMat parquet files/folder or pickle index')
-    parser.add_argument('--force-rebuild', action='store_true')
+    parser.add_argument('--index', default='lemat_parquet_files/unique_pbe/', help='Path to LeMat parquet folder, parquet file, or glob pattern')
     parser.add_argument('--fast', action='store_true', help='Use fast tensor generation pipeline for fixed-topology scenarios (requires JSON config file instead of composition)')
 
     # --- MLIP ARGUMENTS ---
@@ -530,21 +523,14 @@ def main():
     start_time = time.time()
     library_source = None
 
-    if os.path.isdir(args.index):
+    if os.path.isdir(args.index) or os.path.isfile(args.index) or '*' in args.index:
         library_source = args.index
-    elif os.path.isfile(args.index) and not args.force_rebuild:
-        try:
-            with open(args.index, 'rb') as f:
-                library_source = pickle.load(f)
-        except Exception as e:
-            print(f"Error loading pickle: {e}"); sys.exit(1)
-    elif args.base_cif and not os.path.isdir(args.csv_dir):
+    elif args.base_cif:
         print("[INFO] Index not found; proceeding with empty database (--base-cif manual parent mode).")
         library_source = {}
     else:
-        print("Rebuilding index..."); library_source = build_library_index(args.csv_dir, limit=args.limit)
-        if not args.index.endswith('/') and '.' in args.index:
-            with open(args.index, 'wb') as f: pickle.dump(library_source, f)
+        print(f"Error: index '{args.index}' not found. Provide a parquet folder/file via --index, or --base-cif for manual-parent mode.")
+        sys.exit(1)
 
     generator = ProtoCSP(
         library_source,

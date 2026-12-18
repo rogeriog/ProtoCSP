@@ -19,3 +19,17 @@ if _bin not in os.environ.get('PATH', '').split(os.pathsep):
 # pytest collects test*.txt files as doctests by default; the legacy diagnostic
 # output logs in this directory are not tests.
 collect_ignore_glob = ["*.txt"]
+
+# Location of the real LeMat parquet database used by the integration tests.
+# Override with PROTOCSP_LEMAT_PARQUET; defaults to the repo-local lemat_parquet/
+# folder (gitignored; download or symlink the parquet shards there).
+LEMAT_PARQUET = os.environ.get(
+    'PROTOCSP_LEMAT_PARQUET',
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_parquet_files', 'unique_pbe'),
+)
+
+
+def lemat_parquet_available():
+    return os.path.isdir(LEMAT_PARQUET) and any(
+        f.endswith('.parquet') for f in os.listdir(LEMAT_PARQUET)
+    )

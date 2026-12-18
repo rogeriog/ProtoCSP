@@ -247,10 +247,19 @@ def test_ordered_default_unchanged():
 
 
 def test_cli_allow_disordered_smoke(tmp_path):
-    library = {"A": [entry(fe_bcc(), "fe", -8.0)]}
-    index = tmp_path / "library.pkl"
-    with open(index, "wb") as handle:
-        pickle.dump(library, handle)
+    struct = fe_bcc()
+    index = tmp_path / "library.parquet"
+    import polars as pl
+    pl.DataFrame([{
+        "chemical_formula_anonymous": "A",
+        "chemical_formula_reduced": "Fe",
+        "immutable_id": "fe",
+        "energy": -16.0,
+        "nsites": 2,
+        "lattice_vectors": struct.lattice.matrix.tolist(),
+        "species_at_sites": [str(site.specie) for site in struct],
+        "cartesian_site_positions": struct.cart_coords.tolist(),
+    }]).write_parquet(index)
     outdir = tmp_path / "out_disordered"
     result = subprocess.run(
         [

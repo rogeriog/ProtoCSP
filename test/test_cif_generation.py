@@ -11,11 +11,15 @@ import shutil
 
 import pytest
 
+parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # Integration test driving the CLI against the real LeMat database, which is
 # not part of the repository.
+from conftest import LEMAT_PARQUET, lemat_parquet_available
+
 pytestmark = pytest.mark.skipif(
-    not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_formula_indexed')),
-    reason="requires the lemat_formula_indexed database, not included in the repository",
+    not lemat_parquet_available(),
+    reason="requires the LeMat parquet database, not included in the repository",
 )
 
 def test_cif_generation():
@@ -44,11 +48,12 @@ def test_cif_generation():
         # Run main.py
         # REMOVED capture_output=True so you can see the logs directly
         cmd = [
-            sys.executable, "main.py",
+            sys.executable, os.path.join(parent_dir, "protocsp", "main.py"),
             comp,
             "--top-k", "2",
             "--verbose",
             "--save-cif",
+            "--index", LEMAT_PARQUET,
             "--output-dir", output_dir
         ]
         
