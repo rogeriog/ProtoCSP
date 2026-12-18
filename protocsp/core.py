@@ -349,7 +349,7 @@ class ProtoCSP:
                 self._debug(f"[DEBUG] Strategy 0: Found {len(exact_matches_entries)} exact matches.")
                 
                 # --- FIX: Explicitly sort by Energy (Lowest is best) ---
-                # We use 999.0 for entries with no energy so they go to the bottom
+                # Entries with no energy go to the bottom.
                 self._debug([[entry['id'], entry['energy_per_atom']] for entry in exact_matches_entries])
                 exact_matches_entries.sort(
                     key=lambda x: x.get('energy_per_atom') if x.get('energy_per_atom') is not None else math.inf
