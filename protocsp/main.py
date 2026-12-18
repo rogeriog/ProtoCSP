@@ -36,8 +36,25 @@ except ImportError:
     print("Error: 'pymatgen' library not found. Please run 'pip install pymatgen'")
     sys.exit(1)
 
-from core import ProtoCSP, build_library_index
-from tensor_generator import TensorGenerator, run_fast_pipeline
+try:
+    from . import __version__
+    from .core import ProtoCSP, build_library_index
+    from .tensor_generator import TensorGenerator, run_fast_pipeline
+except ImportError:
+    try:
+        from protocsp import __version__
+    except ImportError:
+        __version__ = "unknown"
+    from core import ProtoCSP, build_library_index
+    from tensor_generator import TensorGenerator, run_fast_pipeline
+
+
+def _import_mlip_utils():
+    try:
+        from . import mlip_utils
+    except ImportError:
+        import mlip_utils
+    return mlip_utils
 
 
 def save_structures_as_cif(candidates: List[dict], composition: str, output_dir: str, suffix: str = ""):
@@ -77,6 +94,74 @@ def save_structures_as_cif(candidates: List[dict], composition: str, output_dir:
         except Exception as e:
             print(f"  [ERROR] Failed to save structure {i+1}: {e}")
 
+def write_generation_metadata(candidates: List[dict], args, generation_time: float) -> str:
+    """Write machine-readable generation provenance and fidelity metadata."""
+    os.makedirs(args.output_dir, exist_ok=True)
+    clean_comp = args.composition.replace(' ', '').replace('(', '').replace(')', '').replace('/', '_')
+    json_path = os.path.join(args.output_dir, f"{clean_comp}_generation_metadata.json")
+
+    candidate_data = []
+    for i, entry in enumerate(candidates):
+        struct = entry['structure']
+        candidate_data.append({
+            "rank": i + 1,
+            "formula": struct.composition.reduced_formula,
+            "source_id": entry.get('id') or entry.get('parent_id', 'Unknown'),
+            "parent_id": entry.get('parent_id'),
+            "parent_formula": entry.get('parent_formula', 'Unknown'),
+            "parent_space_group": entry.get('parent_space_group', 'Unknown'),
+            "method": entry.get('method', 'Unknown'),
+            "method_family": entry.get('method_family', 'unknown'),
+            "space_group": entry.get('space_group', 'Unknown'),
+            "num_sites": int(struct.num_sites),
+            "volume_A3": round(float(struct.volume), 3),
+            "density_g_cm3": round(float(struct.density), 4),
+            "exact_candidate_count": entry.get('exact_candidate_count'),
+            "exact_candidate_rank": entry.get('exact_candidate_rank'),
+            "exact_candidate_selection": entry.get('exact_candidate_selection'),
+            "fidelity": entry.get('fidelity', {}),
+            "structural_facts": entry.get('structural_facts', {}),
+            "warnings": entry.get('warnings', []),
+            "database_energy_per_atom_eV": entry.get('database_energy_per_atom'),
+            "formation_energy_per_atom_eV": entry.get('formation_energy_per_atom') if args.mlip else None,
+            "total_energy_per_atom_eV": entry.get('energy_per_atom') if args.mlip else None,
+            "total_energy_eV": entry.get('total_energy') if args.mlip else None
+        })
+
+    payload = {
+        "metadata_schema_version": 1,
+        "composition": args.composition,
+        "num_candidates": len(candidates),
+        "generation_time_seconds": round(float(generation_time), 4),
+        "settings": {
+            "top_k": args.top_k,
+            "max_bases": args.max_bases,
+            "min_atoms": args.min_atoms,
+            "max_atoms": getattr(args, 'max_atoms', None),
+            "max_composition_mismatch": getattr(args, 'max_composition_mismatch', None),
+            "randomize_scaling": bool(args.randomize_scaling),
+            "symmetrize": bool(args.symmetrize),
+            "sqs": bool(args.sqs),
+            "sqs_mode": args.sqs_mode,
+            "sqs_iterations": args.sqs_iterations,
+            "sqs_seed": args.sqs_seed,
+            "allow_disordered": bool(getattr(args, 'allow_disordered', False)),
+            "base_cif": args.base_cif,
+            "site_map": getattr(args, 'site_map_parsed', getattr(args, 'site_map', None)),
+            "check_symmetry": not getattr(args, 'skip_symmetry_analysis', False),
+            "mlip": bool(args.mlip),
+            "mlip_relaxation": bool(args.mlip and not args.no_relax),
+            "engine": args.engine if args.mlip else None,
+            "fmax": args.fmax if args.mlip else None
+        },
+        "candidates": candidate_data
+    }
+
+    with open(json_path, 'w') as f:
+        json.dump(payload, f, indent=2)
+    return json_path
+
+
 def compute_reference_energies(comp_str: str, generator: ProtoCSP, calc, engine: str, fmax: float, output_dir: str, do_relax: bool) -> dict:
     """
     Finds the lowest energy pure element phases from the database, evaluates/relaxes 
@@ -84,7 +169,7 @@ def compute_reference_energies(comp_str: str, generator: ProtoCSP, calc, engine:
     """
     from pymatgen.core import Composition
     from pymatgen.io.ase import AseAtomsAdaptor
-    from mlip_utils import relax_structure
+    relax_structure = _import_mlip_utils().relax_structure
 
     comp = Composition(comp_str)
     elements = [e.symbol for e in comp.elements]
@@ -150,12 +235,24 @@ def evaluate_candidates_with_mlip(candidates: List[dict], calc, engine: str, do_
     Evaluates, optionally relaxes, and calculates the formation energy of each candidate.
     """
     from pymatgen.io.ase import AseAtomsAdaptor
-    from mlip_utils import relax_structure
+    relax_structure = _import_mlip_utils().relax_structure
 
     adapter = AseAtomsAdaptor()
     
     print(f"\n[INFO] Computing energies for {len(candidates)} candidates (Relaxation: {do_relax})...")
     for i, entry in enumerate(candidates):
+        # ASE does not support partial occupancies, so fractional-occupancy
+        # candidates (--allow-disordered output) cannot be evaluated or relaxed.
+        if not entry['structure'].is_ordered:
+            print(f"  [WARNING] Candidate {i+1} has fractional occupancies (disordered output). "
+                  f"Skipping MLIP evaluation; order it first (e.g. without --allow-disordered).")
+            entry['total_energy'] = None
+            entry['energy_per_atom'] = None
+            entry['formation_energy_per_atom'] = None
+            entry.setdefault('warnings', [])
+            if 'mlip_skipped_disordered_occupancy' not in entry['warnings']:
+                entry['warnings'].append('mlip_skipped_disordered_occupancy')
+            continue
         try:
             # Convert pymatgen Structure to ASE Atoms
             atoms = adapter.get_atoms(entry['structure'])
@@ -282,7 +379,7 @@ def run_fast_mode(args) -> None:
         mlip_start = time.time()
         
         try:
-            from mlip_utils import initialize_calculator
+            initialize_calculator = _import_mlip_utils().initialize_calculator
         except ImportError as e:
             print(f"\n[ERROR] Could not import MLIP utilities: {e}")
             sys.exit(1)
@@ -338,8 +435,42 @@ def run_fast_mode(args) -> None:
     print(f"Tensor file: {npz_path}")
     print(f"{'=' * 80}\n")
 
+def print_advisories(candidates: List[dict]) -> None:
+    advice = {
+        'multiple_exact_database_candidates': (
+            'multiple exact database candidates: the selected polymorph is the lowest database-energy entry, '
+            'not necessarily the experimental phase; use --top-k N to inspect alternatives'
+        ),
+        'generated_composition_mismatch_moderate': (
+            'composition mismatch: increase --min-atoms/--max-atoms for a closer approximant, '
+            'or set --max-composition-mismatch to reject approximate candidates'
+        ),
+        'generated_composition_mismatch_high': (
+            'composition mismatch: increase --min-atoms/--max-atoms for a closer approximant, '
+            'or set --max-composition-mismatch to reject approximate candidates'
+        ),
+        'large_generated_supercell': 'large generated supercell: consider lowering --max-atoms or using --skip-symmetry-analysis for throughput',
+        'missing_target_elements': 'missing target elements: the dopant is too dilute for this cell; increase --min-atoms',
+        'disordered_occupancy_output': (
+            'disordered occupancy output: partially occupied sites are not valid input for relaxation/DFT; '
+            'use them for analysis or as input to an ordering workflow'
+        ),
+    }
+    seen = []
+    for entry in candidates:
+        for warning in entry.get('warnings', []):
+            if warning in advice and warning not in seen:
+                seen.append(warning)
+    if seen:
+        print("Advisories:")
+        for warning in seen:
+            print(f"  - {advice[warning]}")
+        print()
+
+
 def main():
     parser = argparse.ArgumentParser(description='ProtoCSP')
+    parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('composition', help='Chemical composition')
     parser.add_argument('--csv-dir', default='../lemat_unique_csv_500_parts', help='Directory containing LeMat CSV parts (legacy fallback)')
     parser.add_argument('--output-dir', default='./generated_structures', help='Output Directory')
@@ -349,15 +480,26 @@ def main():
     parser.add_argument('--base-cif', type=str, default=None, help='Path to a manual CIF file to use as the structural base.')
 
     parser.add_argument('--min-atoms', type=int, default=20, help='Minimum atoms in supercell to ensure stoichiometric accuracy')
+    parser.add_argument('--max-atoms', type=int, default=1200, help='Maximum atoms in generated supercells (default: 1200)')
+    parser.add_argument('--max-composition-mismatch', type=float, default=None, help='Optional maximum allowed target/generated atomic-fraction L1 mismatch')
     parser.add_argument('--randomize-scaling', action='store_true', help='Slightly randomize supercell dimensions for more diversity')
-    parser.add_argument('--symmetrize', action='store_true', help='Use rigorous enumeration to find high-symmetry ordered structures instead of farthest-point sampling')
+    parser.add_argument('--symmetrize', action='store_true',
+                        help='Use enumlib exhaustive enumeration (ordered, Ewald-ranked arrangements) instead of the default farthest-point sampling, in both doping and grouping paths. Costs seconds per structure even when trivial; intended for small careful batches, not high-throughput generation')
 
     parser.add_argument('--sqs', action='store_true', help='Use SQS generation for solid solutions')
     parser.add_argument('--sqs-mode', type=str, default='random', choices=['random', 'systematic', 'cluster'], help='SQS generation mode (default: random)')
     parser.add_argument('--sqs-iterations', type=int, default=100000, help='Iterations for SQS (default: 100000)')
     parser.add_argument('--sqs-seed', type=int, default=None, help='Optional RNG seed for deterministic SQS generation')
+    parser.add_argument('--allow-disordered', action='store_true',
+                        help='Allow fractional-occupancy disordered output from the doping path instead of ordering substitutions')
+    parser.add_argument('--seed', type=int, default=0,
+                        help='RNG seed for supercell sizing and dopant placement (default: 0, deterministic). '
+                             'Use -1 to restore non-deterministic run-to-run diversity')
+    parser.add_argument('--site-map', type=str, default=None,
+                        help='JSON dopant-to-host assignment, e.g. \'{"Ni": "Fe"}\' or \'{"Te": {"Sb": 3, "I": 2}}\'')
 
     parser.add_argument('--save-cif', action='store_true')
+    parser.add_argument('--skip-symmetry-analysis', action='store_true', help='Skip spglib symmetry analysis for faster high-throughput generation')
     parser.add_argument('--verbose', action='store_true')
     parser.add_argument('--index', default='lemat_parquet_files/unique_pbe/', help='Path to LeMat parquet files/folder or pickle index')
     parser.add_argument('--force-rebuild', action='store_true')
@@ -366,7 +508,7 @@ def main():
     # --- MLIP ARGUMENTS ---
     parser.add_argument('--mlip', action='store_true', help='Activate MLIP energy evaluation for final candidates')
     parser.add_argument('--no-relax', action='store_true', help='Skip MLIP relaxation and only perform single-point energy evaluation')
-    parser.add_argument('--fmax', type=float, default=0.01, help='Force tolerance for relaxation in eV/A (default: 0.05)')
+    parser.add_argument('--fmax', type=float, default=0.01, help='Force tolerance for relaxation in eV/A (default: 0.01)')
     parser.add_argument('--engine', type=str, default='mace', choices=['mace', 'esen', 'uma', 'm3gnet', 'gpumd', 'nep', 'calorine'], help='MLIP engine to use (default: mace)')
     parser.add_argument('--model-name', type=str, default='medium-omat-0', help='Model name for MACE (default: medium-omat-0)')
     parser.add_argument('--checkpoint-model', type=str, default=None, help='Path to checkpoint file (Required for eSEN/UMA/NEP)')
@@ -404,7 +546,13 @@ def main():
         if not args.index.endswith('/') and '.' in args.index:
             with open(args.index, 'wb') as f: pickle.dump(library_source, f)
 
-    generator = ProtoCSP(library_source)
+    generator = ProtoCSP(
+        library_source,
+        verbose=args.verbose,
+        check_symmetry=not args.skip_symmetry_analysis,
+        max_composition_mismatch=args.max_composition_mismatch,
+    )
+    generator.MAX_ATOMS = args.max_atoms
 
     manual_base_struct = None
     manual_base_id = None
@@ -416,6 +564,17 @@ def main():
         manual_base_struct.remove_oxidation_states() 
         manual_base_id = os.path.basename(args.base_cif).replace('.cif', '')
         print(f"[INFO] Loaded manual base structure from {args.base_cif}")
+
+    site_map = None
+    if args.site_map:
+        try:
+            site_map = json.loads(args.site_map)
+            if not isinstance(site_map, dict):
+                raise ValueError("site map must be a JSON object")
+            args.site_map_parsed = site_map
+        except (json.JSONDecodeError, ValueError) as e:
+            print(f"[ERROR] Invalid --site-map JSON: {e}")
+            sys.exit(1)
 
     candidates = generator.generate(
         args.composition, 
@@ -430,8 +589,13 @@ def main():
         sqs_mode=args.sqs_mode,
         sqs_iterations=args.sqs_iterations,
         sqs_seed=args.sqs_seed,
+        output_disordered=args.allow_disordered,
+        site_map=site_map,
+        seed=None if args.seed is not None and args.seed < 0 else args.seed,
     )
     generation_time = time.time() - start_time
+    for entry in candidates:
+        entry['database_energy_per_atom'] = entry.get('energy_per_atom')
 
     print("\n" + "=" * 80)
     print(f"GENERATION COMPLETE ({len(candidates)} candidates in {generation_time:.2f}s)")
@@ -447,7 +611,7 @@ def main():
         mlip_start = time.time()
         
         try:
-            from mlip_utils import initialize_calculator
+            initialize_calculator = _import_mlip_utils().initialize_calculator
         except ImportError as e:
             print(f"\n[ERROR] Could not import MLIP utilities: {e}")
             sys.exit(1)
@@ -493,6 +657,12 @@ def main():
         print(f"[INFO] MLIP Evaluation finished in {time.time() - mlip_start:.2f}s")
     # --------------------------------
 
+    try:
+        metadata_path = write_generation_metadata(candidates, args, generation_time)
+        print(f"[INFO] Generation metadata saved to {metadata_path}")
+    except Exception as e:
+        print(f"[WARNING] Failed to write generation metadata: {e}")
+
     print()
 
     if candidates:
@@ -517,16 +687,28 @@ def main():
                 print(f"    Formation Energy: {form_str}")
                 print(f"    Total Energy: {e_str}")
             
-            try:
-                # Store space group on the entry dict for JSON export later
-                sg = struct.get_space_group_info()[0]
-                entry['space_group'] = sg
-            except:
-                sg = "Unknown"
-                entry['space_group'] = sg
+            sg = entry.get('space_group')
+            if not sg:
+                try:
+                    # Store space group on the entry dict for JSON export later
+                    sg = struct.get_space_group_info()[0]
+                    entry['space_group'] = sg
+                except:
+                    sg = "Unknown"
+                    entry['space_group'] = sg
             print(f"    Space Group: {sg}")
+            fidelity = entry.get('fidelity', {})
+            if fidelity:
+                mismatch = fidelity.get('composition_l1_mismatch')
+                mismatch_str = f"{mismatch:.4f}" if mismatch is not None else "N/A"
+                print(f"    Composition fidelity: {fidelity.get('composition_fidelity', 'unknown')} (L1 mismatch: {mismatch_str})")
+            warnings = entry.get('warnings', [])
+            if warnings:
+                print(f"    Warnings: {', '.join(warnings)}")
             print(f"    Volume: {struct.volume:.3f} Å³")
             print()
+
+        print_advisories(candidates)
 
         # --- SAVE JSON FILE WITH ENERGIES ---
         if args.mlip:
@@ -547,7 +729,10 @@ def main():
                     "volume_A3": round(entry['structure'].volume, 3),
                     "formation_energy_per_atom_eV": entry.get('formation_energy_per_atom'),
                     "total_energy_per_atom_eV": entry.get('energy_per_atom'),
-                    "total_energy_eV": entry.get('total_energy')
+                    "total_energy_eV": entry.get('total_energy'),
+                    "fidelity": entry.get('fidelity', {}),
+                    "structural_facts": entry.get('structural_facts', {}),
+                    "warnings": entry.get('warnings', [])
                 })
                 
             with open(json_path, 'w') as f:
@@ -555,6 +740,8 @@ def main():
             print(f"[INFO] MLIP evaluation summary saved to {json_path}")
     else:
         print("No valid candidates generated.")
+        if args.max_composition_mismatch is not None:
+            print(f"[INFO] Composition filtering was active (max L1 mismatch: {args.max_composition_mismatch}).")
 
 if __name__ == "__main__":
     main()

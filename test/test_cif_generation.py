@@ -9,6 +9,15 @@ import sys
 import subprocess
 import shutil
 
+import pytest
+
+# Integration test driving the CLI against the real LeMat database, which is
+# not part of the repository.
+pytestmark = pytest.mark.skipif(
+    not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_formula_indexed')),
+    reason="requires the lemat_formula_indexed database, not included in the repository",
+)
+
 def test_cif_generation():
     print("=" * 80)
     print("TESTING CIF FILE GENERATION")

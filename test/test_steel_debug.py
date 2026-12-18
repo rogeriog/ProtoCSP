@@ -3,6 +3,16 @@
 Debug script for steel composition testing
 """
 
+import pytest
+
+# This script was written against a different project layout
+# (lemat_unique_dataset.CrystalGuesser) that does not exist in this repository.
+# Steel-composition generation is covered by test/test_fidelity.py instead.
+pytest.skip(
+    "obsolete debug script; steel composition coverage lives in test_fidelity.py",
+    allow_module_level=True,
+)
+
 import sys
 sys.path.append('.')
 

@@ -3,7 +3,6 @@ import sys
 import shutil
 import tempfile
 import subprocess
-import logging
 import re
 import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
@@ -15,14 +14,6 @@ from ase.optimize import BFGS
 from ase.io import read
 
 # --- Optional Dependency Checks ---
-try:
-    os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
-    import tensorflow as tf
-    tf.get_logger().setLevel(logging.ERROR)
-    HAVE_TENSORFLOW = True
-except ImportError:
-    HAVE_TENSORFLOW = False
-
 try:
     from mace.calculators import mace_mp
     HAVE_MACE = True
@@ -38,13 +29,13 @@ try:
     from fairchem.core.common.relaxation.ase_utils import OCPCalculator
     HAVE_ESEN = True
     FAIRCHEM_API_VERSION = "old"
-except ImportError:
+except (ImportError, OSError):
     try:
         from fairchem.core import FAIRChemCalculator
         from fairchem.core.calculate.pretrained_mlip import load_predict_unit
         HAVE_UMA = True
         FAIRCHEM_API_VERSION = "new"
-    except ImportError:
+    except (ImportError, OSError):
         pass
 
 try:
