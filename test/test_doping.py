@@ -22,7 +22,7 @@ def csp():
 
 
 def base(name):
-    s = Structure.from_file(os.path.join(ROOT, name))
+    s = Structure.from_file(os.path.join(ROOT, "test", "fixtures", name))
     return {"structure": s, "id": name, "reduced_formula": s.composition.reduced_formula}
 
 

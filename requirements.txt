@@ -29,5 +29,3 @@ ase>=3.22.0
 # fairchem-core     — for engine="esen" / engine="uma"
 # m3gnet            — for engine="m3gnet"
 # calorine          — for engine="nep" / "calorine"
-# tensorflow        — opportunistically imported in mlip_utils (sets
-#                     HAVE_TENSORFLOW); not currently required by any engine
