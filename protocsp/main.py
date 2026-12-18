@@ -37,9 +37,14 @@ except ImportError:
     sys.exit(1)
 
 try:
+    from . import __version__
     from .core import ProtoCSP, build_library_index
     from .tensor_generator import TensorGenerator, run_fast_pipeline
 except ImportError:
+    try:
+        from protocsp import __version__
+    except ImportError:
+        __version__ = "unknown"
     from core import ProtoCSP, build_library_index
     from tensor_generator import TensorGenerator, run_fast_pipeline
 
@@ -465,6 +470,7 @@ def print_advisories(candidates: List[dict]) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description='ProtoCSP')
+    parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('composition', help='Chemical composition')
     parser.add_argument('--csv-dir', default='../lemat_unique_csv_500_parts', help='Directory containing LeMat CSV parts (legacy fallback)')
     parser.add_argument('--output-dir', default='./generated_structures', help='Output Directory')
