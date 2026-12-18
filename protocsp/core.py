@@ -774,10 +774,7 @@ class ProtoCSP:
         # systematic traversal instead: deterministic, still sqsgenerator, and
         # capped at sqs_iterations through the callback below.
         entries = composition_entries()
-        seeded_systematic = sqs_seed is not None and len(entries) == 1
         iter_mode = sqs_mode if sqs_mode in ('random', 'systematic') else 'random'
-        if seeded_systematic:
-            iter_mode = 'systematic'
 
         # Resolve species-based sublattice selectors against the pristine template
         # before any seeded redistribution. Explicit indices are necessary once the
@@ -792,6 +789,20 @@ class ProtoCSP:
                     f"SQS composition supplies {sum(counts.values())} atoms for {len(indices)} selected sites."
                 )
             resolved_entries.append((indices, counts))
+
+        total_permutations = None
+        seeded_systematic = False
+        if sqs_seed is not None and len(resolved_entries) == 1:
+            indices, seed_counts = resolved_entries[0]
+            total_permutations = math.factorial(len(indices))
+            for count in seed_counts.values():
+                total_permutations //= math.factorial(count)
+            # Systematic mode materializes the permutation space in this
+            # pre-release, so use it only for small spaces where deterministic
+            # seeded behavior is affordable.
+            seeded_systematic = total_permutations <= 100_000
+            if seeded_systematic:
+                iter_mode = 'systematic'
 
         normalized_entries = []
         for indices, counts in resolved_entries:
@@ -835,10 +846,6 @@ class ProtoCSP:
             # Systematic mode otherwise ignores ``iterations`` and scans the full
             # combinatorial space. Small chunks let us stop deterministically at
             # the requested work budget (with at most one chunk of overshoot).
-            indices, counts = resolved_entries[0]
-            total_permutations = math.factorial(len(indices))
-            for count in counts.values():
-                total_permutations //= math.factorial(count)
             chunk_size = max(1, min(256, int(sqs_iterations), int(total_permutations)))
             config_dict['chunk_size'] = chunk_size
 
