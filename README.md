@@ -60,6 +60,8 @@ cd ProtoCSP
 pip install -r requirements.txt
 ```
 
+`sqsgenerator` is optional and is needed only for `--sqs`. Pip wheels require glibc >= 2.34. On older-glibc clusters, install the conda-forge build instead (`conda install -c conda-forge sqsgenerator`); the tested 0.4.9 conda-forge package exposes the 0.5-style API used by ProtoCSP.
+
 ### Optional MLIP Dependencies
 
 For MLIP evaluation and structural relaxation, install the corresponding packages:
