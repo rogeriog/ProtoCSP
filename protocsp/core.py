@@ -72,8 +72,12 @@ class ProtoCSP:
     Operates on Entry Dictionaries to preserve metadata.
     """
 
-    def __init__(self, library_source: Union[Dict[str, List[Dict]], str]):
+    def __init__(self, library_source: Union[Dict[str, List[Dict]], str], verbose: bool = False,
+                 check_symmetry: bool = True, max_composition_mismatch: Optional[float] = None):
         self.library_source = library_source
+        self.verbose = verbose
+        self.check_symmetry = check_symmetry
+        self.max_composition_mismatch = max_composition_mismatch
         self.MAX_ATOMS = 1200
         
         self.is_folder_mode = False
@@ -96,6 +100,10 @@ class ProtoCSP:
                 self._cache = {}
             else:
                 print(f"Warning: {library_source} is not a valid directory or parquet pattern.")
+
+    def _debug(self, *args):
+        if self.verbose:
+            print(*args)
 
     def _get_entries(self, anon_formula: str) -> List[Dict[str, Any]]:
         """Helper to fetch entries without instantiation."""
@@ -208,14 +216,14 @@ class ProtoCSP:
         target_reduced_formula = target_comp.reduced_formula
         anon_formula = target_comp.anonymized_formula
         
-        print(f"[DEBUG] Starting guess for {target_reduced_formula} (Anon: {anon_formula})")
+        self._debug(f"[DEBUG] Starting guess for {target_reduced_formula} (Anon: {anon_formula})")
         guesses = [] # List of Dicts
 
         # --- MANUAL BASE STRUCTURE HANDLING ---
         if manual_base_struct is not None:
             manual_base_struct = manual_base_struct.copy()
             manual_base_struct.remove_oxidation_states()
-            print(f"[DEBUG] Strategy: Bypassing database to use manual base structure...")
+            self._debug(f"[DEBUG] Strategy: Bypassing database to use manual base structure...")
             try:
                 sga = SpacegroupAnalyzer(manual_base_struct, symprec=0.1)
                 sg = sga.get_space_group_symbol()
@@ -232,7 +240,7 @@ class ProtoCSP:
             
             # 1. CHECK FOR EXACT MATCH
             if manual_base_struct.composition.reduced_composition == target_comp.reduced_composition:
-                print("[DEBUG] Manual base is an EXACT match. Returning as is.")
+                self._debug("[DEBUG] Manual base is an EXACT match. Returning as is.")
                 base_entry['method'] = 'Manual Base (Exact Match)'
                 guesses.append(base_entry)
                 return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
@@ -240,7 +248,7 @@ class ProtoCSP:
             # 2. CHECK FOR SIMPLE TRANSMUTATION (1-to-1 element mapping; cannot split an element)
             elif (len(manual_base_struct.composition.elements) == len(target_comp.elements)
                   and not any(isinstance(v, dict) for v in (site_map or {}).values())):
-                print("[DEBUG] Manual base has the same number of elements. Attempting transmutation...")
+                self._debug("[DEBUG] Manual base has the same number of elements. Attempting transmutation...")
                 candidate = self._transmute_structure(base_entry, target_comp, site_map=site_map)
                 if candidate:
                     candidate['method'] = 'Manual Base (Transmuted)'
@@ -248,7 +256,7 @@ class ProtoCSP:
                     return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
             # 3. FALLBACK TO DOPING
-            print("[DEBUG] Manual base requires complex doping/alloying...")
+            self._debug("[DEBUG] Manual base requires complex doping/alloying...")
             major_elements = list(manual_base_struct.composition.elements)
             
             # --- MODIFIED SCALING LOGIC ---
@@ -308,7 +316,7 @@ class ProtoCSP:
                     print(f"[WARNING] Manual Doping failed on iter {i}: {e}")
                     
             if guesses:
-                print(f"[DEBUG] Successfully generated {len(guesses)} structures from manual base.")
+                self._debug(f"[DEBUG] Successfully generated {len(guesses)} structures from manual base.")
             else:
                 print(f"[WARNING] Failed to generate valid structures from the manual base.")
                 
@@ -316,7 +324,7 @@ class ProtoCSP:
         
         t_load = time.time()
         entries = self._get_entries(anon_formula)
-        print(f"[DEBUG] Loaded {len(entries)} entries for {anon_formula} in {time.time()-t_load:.4f}s")
+        self._debug(f"[DEBUG] Loaded {len(entries)} entries for {anon_formula} in {time.time()-t_load:.4f}s")
         
         if entries:
             # --- Strategy 0: Exact Database Match (Robust) ---
@@ -328,7 +336,7 @@ class ProtoCSP:
             
             # 2. Slow Composition Check (Fixes NaCl vs ClNa issue)
             if not exact_matches_entries:
-                print(f"[DEBUG] Exact string match failed. Trying robust chemical comparison...")
+                self._debug(f"[DEBUG] Exact string match failed. Trying robust chemical comparison...")
                 target_reduced_comp = target_comp.reduced_composition
                 for e in entries:
                     try:
@@ -338,11 +346,11 @@ class ProtoCSP:
                     except: continue
         
             if exact_matches_entries:
-                print(f"[DEBUG] Strategy 0: Found {len(exact_matches_entries)} exact matches.")
+                self._debug(f"[DEBUG] Strategy 0: Found {len(exact_matches_entries)} exact matches.")
                 
                 # --- FIX: Explicitly sort by Energy (Lowest is best) ---
                 # We use 999.0 for entries with no energy so they go to the bottom
-                print([[entry['id'], entry['energy_per_atom']] for entry in exact_matches_entries])
+                self._debug([[entry['id'], entry['energy_per_atom']] for entry in exact_matches_entries])
                 exact_matches_entries.sort(
                     key=lambda x: x.get('energy_per_atom') if x.get('energy_per_atom') is not None else math.inf
                 )
@@ -361,16 +369,16 @@ class ProtoCSP:
                         hydrated['exact_candidate_selection'] = 'lowest_energy_per_atom_first'
                         hydrated_candidates.append(hydrated)
                 
-                print(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
+                self._debug(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
                 return self._finalize_candidates(hydrated_candidates, top_k, target_comp=target_comp)
             else:
                 if len(entries) > 0:
                     examples = [e.get('reduced_formula', 'N/A') for e in entries[:5]]
-                    print(f"[DEBUG] Strategy 0 Failed completely. Target: '{target_reduced_formula}'. Top DB Entries: {examples}...")
+                    self._debug(f"[DEBUG] Strategy 0 Failed completely. Target: '{target_reduced_formula}'. Top DB Entries: {examples}...")
 
             # --- Strategy 1: Transmutation ---
             limit_transmute = 50
-            print(f"[DEBUG] Strategy 1: Transmuting top {min(len(entries), limit_transmute)} chemically relevant prototypes...")
+            self._debug(f"[DEBUG] Strategy 1: Transmuting top {min(len(entries), limit_transmute)} chemically relevant prototypes...")
             
             ranked_entries = self._rank_prototypes_by_similarity(entries, target_comp)
 
@@ -380,29 +388,29 @@ class ProtoCSP:
                 parent = self._hydrate_entry(e)
                 if not parent:
                     continue
-                print(e['id'], e['energy_per_atom'], parent['reduced_formula'])
+                self._debug(e['id'], e['energy_per_atom'], parent['reduced_formula'])
                 
                 candidate = self._transmute_structure(parent, target_comp)
                 if candidate:
                     guesses.append(candidate)
                     count_trans += 1
-            print(f"[DEBUG] Strategy 1 generated {count_trans} candidates in {time.time()-t_trans:.4f}s")
+            self._debug(f"[DEBUG] Strategy 1 generated {count_trans} candidates in {time.time()-t_trans:.4f}s")
             
             if guesses:
                 return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
         # --- Strategy 2: Generalized Grouping ---
-        print(f"[DEBUG] Strategy 2: Attempting generalized grouping...")
+        self._debug(f"[DEBUG] Strategy 2: Attempting generalized grouping...")
         t_group = time.time()
         mixed_candidates = self._attempt_generalized_grouping(target_comp)
-        print(f"[DEBUG] Strategy 2 generated {len(mixed_candidates)} candidates in {time.time()-t_group:.4f}s")
+        self._debug(f"[DEBUG] Strategy 2 generated {len(mixed_candidates)} candidates in {time.time()-t_group:.4f}s")
         
         if mixed_candidates:
             guesses.extend(mixed_candidates)
             return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
         # --- Strategy 3: Recursive Reduction ---
-        print(f"[DEBUG] Strategy 3: Recursive Reduction/Doping...")
+        self._debug(f"[DEBUG] Strategy 3: Recursive Reduction/Doping...")
         t_red = time.time()
          
         base_entries, major_elements = self._find_base_entries(target_comp, num_bases=max_bases)
@@ -420,7 +428,7 @@ class ProtoCSP:
             for base_entry in base_entries:
                 base_formula = base_entry.get('reduced_formula', 'Unknown')
                 base_id = base_entry.get('id', 'Unknown')
-                print(f"[DEBUG] Strategy 3: Doping base structure {base_formula} ({base_id})...")
+                self._debug(f"[DEBUG] Strategy 3: Doping base structure {base_formula} ({base_id})...")
                 
                 for i in range(attempts_per_base):
                     try:
@@ -448,36 +456,75 @@ class ProtoCSP:
                         continue
 
             if doped_guesses:
-                print(f"[DEBUG] Strategy 3: Successfully generated {len(doped_guesses)} total doped structures")
+                self._debug(f"[DEBUG] Strategy 3: Successfully generated {len(doped_guesses)} total doped structures")
                 guesses.extend(doped_guesses)
             else:
-                print(f"[DEBUG] Strategy 3: WARNING - Base structures found but all doping attempts failed!")
+                self._debug(f"[DEBUG] Strategy 3: WARNING - Base structures found but all doping attempts failed!")
         else:
-            print("[DEBUG] Strategy 3: No suitable base structure found.")
+            self._debug("[DEBUG] Strategy 3: No suitable base structure found.")
 
-        print(f"[DEBUG] Strategy 3 finished in {time.time()-t_red:.4f}s")
-        print(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
+        self._debug(f"[DEBUG] Strategy 3 finished in {time.time()-t_red:.4f}s")
+        self._debug(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
         return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
         
+    @staticmethod
+    def _composition_l1_mismatch(comp_a: Composition, comp_b: Composition) -> float:
+        amounts_a = comp_a.get_el_amt_dict()
+        amounts_b = comp_b.get_el_amt_dict()
+        total_a = sum(amounts_a.values()) or 1.0
+        total_b = sum(amounts_b.values()) or 1.0
+        elements = set(amounts_a) | set(amounts_b)
+        return float(sum(abs(amounts_a.get(el, 0.0) / total_a - amounts_b.get(el, 0.0) / total_b) for el in elements))
+
+    @staticmethod
+    def _method_family(method: str) -> str:
+        method_lower = (method or '').lower()
+        if 'database exact match' in method_lower:
+            return 'exact_database_match'
+        if 'manual base (exact match)' in method_lower:
+            return 'manual_exact_match'
+        if 'exact match (unmodified supercell)' in method_lower:
+            return 'doped_exact_composition_supercell'
+        if 'sqs' in method_lower:
+            return 'sqs_doping'
+        if 'symmetrized enumeration' in method_lower:
+            return 'enumerated_doping'
+        if 'doping' in method_lower:
+            return 'doping'
+        if 'transmutation' in method_lower:
+            return 'transmutation'
+        if 'generalized grouping' in method_lower:
+            return 'generalized_grouping'
+        return 'unknown'
+
     def _finalize_candidates(self, candidates: List[Dict[str, Any]], top_k: int,
                              target_comp: Optional[Composition] = None) -> List[Dict[str, Any]]:
         """
-        Scale, validate, and deduplicate results without mutating source entries.
+        Scale, validate, annotate, and deduplicate results without mutating source entries.
         """
         valid_candidates = []
         seen_hashes = set()
         target_symbols = {e.symbol for e in target_comp.elements} if target_comp is not None else None
         
-        print(f"[DEBUG] Finalizing {len(candidates)} candidates...")
+        self._debug(f"[DEBUG] Finalizing {len(candidates)} candidates...")
         
         for entry in candidates:
             struct = entry['structure']
             method = entry.get('method', '')
 
+            if target_comp is not None and self.max_composition_mismatch is not None:
+                pre_mismatch = self._composition_l1_mismatch(target_comp, struct.composition)
+                if pre_mismatch > self.max_composition_mismatch:
+                    self._debug(
+                        f"[DEBUG] Rejecting {entry.get('id', 'candidate')}: composition L1 mismatch "
+                        f"{pre_mismatch:.4f} exceeds {self.max_composition_mismatch:.4f}"
+                    )
+                    continue
+
             if target_symbols is not None:
                 foreign = {getattr(e, 'symbol', str(e)) for e in struct.composition.elements} - target_symbols
                 if foreign:
-                    print(f"[DEBUG] Rejecting {entry.get('id', 'candidate')}: foreign elements {sorted(foreign)}")
+                    self._debug(f"[DEBUG] Rejecting {entry.get('id', 'candidate')}: foreign elements {sorted(foreign)}")
                     continue
 
             preserve_parent_geometry = method in {'Database Exact Match', 'Manual Base (Exact Match)'}
@@ -488,14 +535,22 @@ class ProtoCSP:
                 scaled_struct, scaled_min_dist = self._scale_lattice(struct.copy(), return_min_distance=True)
             
             if self._sanity_check(scaled_struct, min_dist=scaled_min_dist):
-                try:
-                    sg = scaled_struct.get_space_group_info()[0]
-                except:
-                    sg = "Unknown"
+                is_centrosymmetric = None
+                if self.check_symmetry:
+                    try:
+                        sga = SpacegroupAnalyzer(scaled_struct, symprec=0.1)
+                        sg = sga.get_space_group_symbol()
+                        dataset = sga.get_symmetry_dataset()
+                        rotations = getattr(dataset, 'rotations', []) if dataset is not None else []
+                        is_centrosymmetric = any(np.allclose(rot, -np.eye(3), atol=1e-5) for rot in rotations)
+                    except Exception:
+                        sg = "Unknown"
+                else:
+                    sg = "Not analyzed"
                 
                 try:
                     struct_fp = round(sum(site.specie.Z * sum(site.frac_coords) for site in scaled_struct), 2)
-                except:
+                except Exception:
                     struct_fp = 0.0
                 
                 comp_vol_hash = (
@@ -511,10 +566,57 @@ class ProtoCSP:
                     final_entry = entry.copy()
                     final_entry['structure'] = scaled_struct
                     final_entry['space_group'] = sg
+                    final_entry['method_family'] = self._method_family(method)
+
+                    warnings = []
+                    mismatch = None
+                    fidelity_tier = None
+                    composition_exact = None
+                    if target_comp is not None:
+                        mismatch = self._composition_l1_mismatch(target_comp, scaled_struct.composition)
+                        composition_exact = (
+                            scaled_struct.composition.reduced_composition == target_comp.reduced_composition
+                            or mismatch <= 1e-8
+                        )
+                        if composition_exact:
+                            fidelity_tier = 'exact'
+                        elif mismatch <= 0.02:
+                            fidelity_tier = 'high'
+                        elif mismatch <= 0.05:
+                            fidelity_tier = 'moderate'
+                            warnings.append('generated_composition_mismatch_moderate')
+                        else:
+                            fidelity_tier = 'low'
+                            warnings.append('generated_composition_mismatch_high')
+
+                        generated_symbols = {getattr(e, 'symbol', str(e)) for e in scaled_struct.composition.elements}
+                        if target_symbols - generated_symbols:
+                            warnings.append('missing_target_elements')
+
+                    if final_entry.get('exact_candidate_count', 0) > 1:
+                        warnings.append('multiple_exact_database_candidates')
+                    if scaled_struct.num_sites > 500:
+                        warnings.append('large_generated_supercell')
+
+                    final_entry['fidelity'] = {
+                        'target_reduced_formula': target_comp.reduced_formula if target_comp is not None else None,
+                        'generated_reduced_formula': scaled_struct.composition.reduced_formula,
+                        'composition_exact': composition_exact,
+                        'composition_l1_mismatch': mismatch,
+                        'composition_fidelity': fidelity_tier,
+                        'nsites': int(scaled_struct.num_sites),
+                        'parent_geometry_preserved': bool(preserve_parent_geometry),
+                    }
+                    final_entry['structural_facts'] = {
+                        'space_group': sg,
+                        'is_centrosymmetric': is_centrosymmetric,
+                        'is_ordered': bool(scaled_struct.is_ordered),
+                    }
+                    final_entry['warnings'] = warnings
                     valid_candidates.append(final_entry)
                     seen_hashes.add(comp_vol_hash)
         
-        print(f"[DEBUG] Returning top {min(len(valid_candidates), top_k)} unique candidates.")
+        self._debug(f"[DEBUG] Returning top {min(len(valid_candidates), top_k)} unique candidates.")
         return valid_candidates[:top_k]
 
     def _transmute_structure(self, parent_entry: Dict[str, Any], target_comp: Composition,
@@ -554,7 +656,7 @@ class ProtoCSP:
             new_struct = parent_struct.copy()
             new_struct.replace_species(species_map)
             if new_struct.composition.reduced_composition != target_comp.reduced_composition:
-                print(f"[DEBUG] Transmutation rejected: {new_struct.composition.reduced_formula} != {target_comp.reduced_formula}")
+                self._debug(f"[DEBUG] Transmutation rejected: {new_struct.composition.reduced_formula} != {target_comp.reduced_formula}")
                 return None
             
             # Create new wrapper
@@ -609,7 +711,7 @@ class ProtoCSP:
         major_elements_sorted = sorted(major_elements, key=lambda e: e.X)
         species_map = {}
         
-        print(f"[DEBUG] Doping: Mapping Target Major {major_elements_sorted} -> Base Sites {base_elements}")
+        self._debug(f"[DEBUG] Doping: Mapping Target Major {major_elements_sorted} -> Base Sites {base_elements}")
 
         if len(base_elements) == len(major_elements_sorted):
             species_map = {p: t for p, t in zip(base_elements, major_elements_sorted)}
@@ -618,10 +720,10 @@ class ProtoCSP:
             target_majors = [el for el in major_elements_sorted if target_amounts.get(getattr(el, 'symbol', str(el)), 0) > 0]
             primary = max(target_majors or major_elements_sorted,
                           key=lambda el: target_amounts.get(getattr(el, 'symbol', str(el)), 0.0))
-            print(f"[DEBUG] Doping: Single-site base mapped to majority element {primary.symbol}.")
+            self._debug(f"[DEBUG] Doping: Single-site base mapped to majority element {primary.symbol}.")
             species_map = {base_elements[0]: primary}
         else:
-            print(f"[DEBUG] Doping: Complex mismatch. Attempting naive mapping.")
+            self._debug(f"[DEBUG] Doping: Complex mismatch. Attempting naive mapping.")
             for i, base_el in enumerate(base_elements):
                 if i < len(major_elements_sorted):
                     species_map[base_el] = major_elements_sorted[i]
@@ -630,7 +732,7 @@ class ProtoCSP:
             transmuted_base = base_struct.copy()
             transmuted_base.replace_species(species_map)
         except ValueError:
-            print(f"[DEBUG] Doping: Transmutation failed.")
+            self._debug(f"[DEBUG] Doping: Transmutation failed.")
             return None
 
         def majority_species(site):
@@ -713,13 +815,13 @@ class ProtoCSP:
         else:
             scaling_matrix = [1, 1, 1]
             
-        print(f"[DEBUG] Doping: Scaling base {scaling_matrix} to approx {target_cluster_size} lattice atoms.")
+        self._debug(f"[DEBUG] Doping: Scaling base {scaling_matrix} to approx {target_cluster_size} lattice atoms.")
         
         supercell = transmuted_base.copy()
         supercell.make_supercell(scaling_matrix)
 
         if supercell.composition.reduced_composition == target_comp.reduced_composition:
-            print("[DEBUG] Exact composition match detected. Bypassing targeted substitution.")
+            self._debug("[DEBUG] Exact composition match detected. Bypassing targeted substitution.")
             return [{
                 'structure': supercell,
                 'id': f"doped_from_{base_entry.get('id', 'unknown')}",
@@ -776,7 +878,7 @@ class ProtoCSP:
                 continue
             if dopant in interstitial_elements:
                 d_radius = float(dopant.atomic_radius or host_radius)
-                print(f"[DEBUG] Doping: Element {dopant.symbol} (r={d_radius:.3f} Å) is INTERSTITIAL (Ratio: {d_radius / host_radius:.2f})")
+                self._debug(f"[DEBUG] Doping: Element {dopant.symbol} (r={d_radius:.3f} Å) is INTERSTITIAL (Ratio: {d_radius / host_radius:.2f})")
                 interstitial_tasks.extend([dopant] * count)
                 continue
 
@@ -792,7 +894,7 @@ class ProtoCSP:
                     host = hosts_by_symbol[sym]
                     excess_hosts[host] = excess_hosts.get(host, 0) - n
                     substitution_tasks.append((dopant, host, n))
-                    print(f"[DEBUG] Doping: {n} {dopant.symbol} -> {sym} (split site_map).")
+                    self._debug(f"[DEBUG] Doping: {n} {dopant.symbol} -> {sym} (split site_map).")
                 continue
 
             forced = [h for h in host_elements if isinstance(split, str) and split == getattr(h, 'symbol', str(h))]
@@ -802,13 +904,13 @@ class ProtoCSP:
             if forced:
                 target_host = forced[0]
                 excess_hosts.setdefault(target_host, 0)
-                print(f"[DEBUG] Doping: {dopant.symbol} -> {target_host} (site_map).")
+                self._debug(f"[DEBUG] Doping: {dopant.symbol} -> {target_host} (site_map).")
             elif same_group_hosts:
                 target_host = same_group_hosts[0]
-                print(f"[DEBUG] Doping: {dopant.symbol} shares a group with {target_host.symbol}. Forcing SUBSTITUTIONAL.")
+                self._debug(f"[DEBUG] Doping: {dopant.symbol} shares a group with {target_host.symbol}. Forcing SUBSTITUTIONAL.")
             elif available:
                 target_host = min(available, key=lambda h: abs(h.X - dopant.X))
-                print(f"[DEBUG] Doping: Element {dopant.symbol} is SUBSTITUTIONAL. Target: {target_host.symbol} (closest electronegativity).")
+                self._debug(f"[DEBUG] Doping: Element {dopant.symbol} is SUBSTITUTIONAL. Target: {target_host.symbol} (closest electronegativity).")
             else:
                 target_host = min(host_elements, key=lambda h: abs(h.X - dopant.X))
                 excess_hosts.setdefault(target_host, 0)
@@ -828,7 +930,7 @@ class ProtoCSP:
                 host_to_mix[host][dopant] = count
 
             if symmetrize:
-                print(f"[DEBUG] Doping: Applying sequential symmetry-preserving enumeration (symmetrize=True)...")
+                self._debug(f"[DEBUG] Doping: Applying sequential symmetry-preserving enumeration (symmetrize=True)...")
                 
                 # --- UPFRONT COMBINATORIAL CHECK ---
                 # Impede it to hang for minutes/hours.
@@ -847,7 +949,7 @@ class ProtoCSP:
                             comb *= math.comb(n_rem, count)
                             n_rem -= count
                             
-                    print(f"[DEBUG] Doping: Sublattice {host.symbol} has ~{comb:,} theoretical combinations.")
+                    self._debug(f"[DEBUG] Doping: Sublattice {host.symbol} has ~{comb:,} theoretical combinations.")
                     
                     if comb > MAX_COMBINATIONS:
                         print(f"[WARNING] Sublattice {host.symbol} exceeds enumeration threshold ({comb:,} > {MAX_COMBINATIONS:,}).")
@@ -856,7 +958,7 @@ class ProtoCSP:
                 
                 # Decide whether to enumerate or immediately bail to FPS
                 if space_too_large:
-                    print("[DEBUG] Bypassing enumlib to prevent hanging. Forcing Farthest-Point Sampling fallback.")
+                    self._debug("[DEBUG] Bypassing enumlib to prevent hanging. Forcing Farthest-Point Sampling fallback.")
                     symmetrize_success = False
                 else:
                     # Start with a list containing just the pristine ordered supercell
@@ -865,7 +967,7 @@ class ProtoCSP:
                     try:
                         # Process one host sublattice at a time (Sequential Doping)
                         for host_idx, (host, dopant_counts) in enumerate(host_to_mix.items()):
-                            print(f"[DEBUG] Doping: Enumerating substitutions for host {host.symbol}...")
+                            self._debug(f"[DEBUG] Doping: Enumerating substitutions for host {host.symbol}...")
                             next_candidates = []
 
                             # Keep a small beam width for intermediate steps to prevent branching explosion.
@@ -935,7 +1037,7 @@ class ProtoCSP:
                         symmetrize_success = False
             # 
             elif sqs:
-                print(f"[DEBUG] Doping: Applying SQS generation ({sqs_iterations:,} iterations)...")
+                self._debug(f"[DEBUG] Doping: Applying SQS generation ({sqs_iterations:,} iterations)...")
                 try:
                     from sqsgenerator import parse_config, optimize, to_pymatgen
                     
@@ -1053,7 +1155,7 @@ class ProtoCSP:
 
             # Farthest-Point Sampling Fallback (runs if --symmetrize/sqs omitted OR if they fail)
             if not symmetrize_success and not sqs_success:
-                print(f"[DEBUG] Doping: Applying targeted farthest-point substitution to generate {top_k} candidates...")
+                self._debug(f"[DEBUG] Doping: Applying targeted farthest-point substitution to generate {top_k} candidates...")
                 fps_candidates = []
                 
                 # Generate 'top_k' distinct structures
@@ -1115,7 +1217,7 @@ class ProtoCSP:
                 return fps_candidates
         # 6. Interstitial-Only Insertion (Runs if there were NO substitution tasks)
         if interstitial_tasks:
-            print(f"[DEBUG] Doping: Applying interstitial insertion to generate {top_k} candidates...")
+            self._debug(f"[DEBUG] Doping: Applying interstitial insertion to generate {top_k} candidates...")
             interstitial_candidates = []
             
             for attempt in range(top_k):
@@ -1162,11 +1264,11 @@ class ProtoCSP:
         Raises:
             No explicit exceptions raised, but may propagate pymatgen errors
         """
-        print(f"[DEBUG] Interstitial Insertion: Starting with {len(species_list)} species to insert into structure with {struct.num_sites} sites.")
+        self._debug(f"[DEBUG] Interstitial Insertion: Starting with {len(species_list)} species to insert into structure with {struct.num_sites} sites.")
         
         # Input validation
         if not species_list:
-            print("[DEBUG] Interstitial Insertion: No species to insert, returning original structure.")
+            self._debug("[DEBUG] Interstitial Insertion: No species to insert, returning original structure.")
             return struct
         
         if struct.num_sites == 0:
@@ -1181,14 +1283,14 @@ class ProtoCSP:
         THRESHOLDS = [1.1, 0.9, 0.7, 0.5]
         MAX_ATTEMPTS_PER_THRESHOLD = 100
         
-        print(f"[DEBUG] Interstitial Insertion: Using thresholds {THRESHOLDS} for void detection.")
+        self._debug(f"[DEBUG] Interstitial Insertion: Using thresholds {THRESHOLDS} for void detection.")
         
         for i, specie in enumerate(species_list):
-            print(f"[DEBUG] Interstitial Insertion: Attempting to insert specie {specie.symbol} ({i+1}/{len(species_list)})")
+            self._debug(f"[DEBUG] Interstitial Insertion: Attempting to insert specie {specie.symbol} ({i+1}/{len(species_list)})")
             inserted = False
             
             for threshold in THRESHOLDS:
-                print(f"[DEBUG] Interstitial Insertion: Trying threshold {threshold} Å for {specie.symbol}")
+                self._debug(f"[DEBUG] Interstitial Insertion: Trying threshold {threshold} Å for {specie.symbol}")
                 attempts = 0
                 for _ in range(MAX_ATTEMPTS_PER_THRESHOLD):
                     attempts += 1
@@ -1200,7 +1302,7 @@ class ProtoCSP:
                         if not neighbors:
                             struct.append(specie, rand_frac)
                             inserted = True
-                            print(f"[DEBUG] Interstitial Insertion: Successfully inserted {specie.symbol} at fractional coords {rand_frac} after {attempts} attempts with threshold {threshold} Å.")
+                            self._debug(f"[DEBUG] Interstitial Insertion: Successfully inserted {specie.symbol} at fractional coords {rand_frac} after {attempts} attempts with threshold {threshold} Å.")
                             break
                     except Exception as e:
                         print(f"[WARNING] Interstitial Insertion: Error during neighbor search: {e}")
@@ -1209,19 +1311,19 @@ class ProtoCSP:
                 if inserted:
                     break
                 else:
-                    print(f"[DEBUG] Interstitial Insertion: Failed to insert {specie.symbol} with threshold {threshold} Å after {MAX_ATTEMPTS_PER_THRESHOLD} attempts.")
+                    self._debug(f"[DEBUG] Interstitial Insertion: Failed to insert {specie.symbol} with threshold {threshold} Å after {MAX_ATTEMPTS_PER_THRESHOLD} attempts.")
             
             if not inserted:
                 # Absolute fallback - random placement regardless of neighbors
                 fallback_frac = np.random.rand(3)
                 try:
                     struct.append(specie, fallback_frac)
-                    print(f"[DEBUG] Interstitial Insertion: Absolute fallback - inserted {specie.symbol} at random fractional coords {fallback_frac}.")
+                    self._debug(f"[DEBUG] Interstitial Insertion: Absolute fallback - inserted {specie.symbol} at random fractional coords {fallback_frac}.")
                 except Exception as e:
                     print(f"[ERROR] Interstitial Insertion: Failed to append {specie.symbol}: {e}")
                     raise
         
-        print(f"[DEBUG] Interstitial Insertion: Completed. Structure now has {struct.num_sites} sites.")
+        self._debug(f"[DEBUG] Interstitial Insertion: Completed. Structure now has {struct.num_sites} sites.")
         return struct
 
     def _find_base_entry(self, target_comp: Composition) -> Tuple[Optional[Dict[str, Any]], List[Element]]:
@@ -1242,9 +1344,9 @@ class ProtoCSP:
         min_rmsd = float('inf')
         best_mass_coverage = 0.0
 
-        print(f"[DEBUG] Reduction: Starting with composition {target_comp.reduced_formula}")
-        print(f"[DEBUG] Reduction: Element fractions: {', '.join([f'{sym}={frac:.3f}' for sym, frac in sorted(element_fractions.items(), key=lambda x: -x[1])])}")
-        print(f"[DEBUG] Reduction: Hierarchical reduction order (smallest first): {[e.symbol for e in elements_sorted]}")
+        self._debug(f"[DEBUG] Reduction: Starting with composition {target_comp.reduced_formula}")
+        self._debug(f"[DEBUG] Reduction: Element fractions: {', '.join([f'{sym}={frac:.3f}' for sym, frac in sorted(element_fractions.items(), key=lambda x: -x[1])])}")
+        self._debug(f"[DEBUG] Reduction: Hierarchical reduction order (smallest first): {[e.symbol for e in elements_sorted]}")
 
         # Try removing elements one by one (smallest first)
         for i in range(len(elements_sorted) + 1):
@@ -1262,12 +1364,12 @@ class ProtoCSP:
             dummy_comp = Composition({e: 1.0 for e in amounts.keys()})
             anon_formula = dummy_comp.anonymized_formula
 
-            print(f"[DEBUG] Reduction Step {i}: Testing subset {current_subset_comp.reduced_formula} -> Class {anon_formula} (Coverage: {current_coverage:.1%})")
+            self._debug(f"[DEBUG] Reduction Step {i}: Testing subset {current_subset_comp.reduced_formula} -> Class {anon_formula} (Coverage: {current_coverage:.1%})")
 
             entries = self._get_entries(anon_formula)
 
             if entries:
-                print(f"[DEBUG]   -> Found {len(entries)} prototypes for class {anon_formula}")
+                self._debug(f"[DEBUG]   -> Found {len(entries)} prototypes for class {anon_formula}")
 
                 # Rank by chemical similarity to the CURRENT SUBSET
                 ranked = self._rank_prototypes_by_similarity(entries, current_subset_comp)
@@ -1300,18 +1402,18 @@ class ProtoCSP:
                     
                     if best_entry is None:
                          update = True
-                         print(f"[DEBUG]   -> First match: {top_formula} (RMSD: {rmsd:.3f}). Setting as baseline.")
+                         self._debug(f"[DEBUG]   -> First match: {top_formula} (RMSD: {rmsd:.3f}). Setting as baseline.")
                     elif is_significant_improvement:
                          update = True
-                         print(f"[DEBUG]   -> Significant RMSD improvement ({min_rmsd:.3f} -> {rmsd:.3f}). Updating despite coverage change.")
+                         self._debug(f"[DEBUG]   -> Significant RMSD improvement ({min_rmsd:.3f} -> {rmsd:.3f}). Updating despite coverage change.")
                     elif (rmsd < min_rmsd) and is_acceptable_mass_loss:
                          update = True
-                         print(f"[DEBUG]   -> Better RMSD ({rmsd:.3f}) with acceptable mass loss. Updating.")
+                         self._debug(f"[DEBUG]   -> Better RMSD ({rmsd:.3f}) with acceptable mass loss. Updating.")
                     elif (rmsd < min_rmsd) and not is_acceptable_mass_loss:
                          update = False
-                         print(f"[DEBUG]   -> Lower RMSD found ({rmsd:.3f}), but mass coverage dropped too much ({best_mass_coverage:.1%} -> {current_coverage:.1%}). Keeping previous base.")
+                         self._debug(f"[DEBUG]   -> Lower RMSD found ({rmsd:.3f}), but mass coverage dropped too much ({best_mass_coverage:.1%} -> {current_coverage:.1%}). Keeping previous base.")
                     else:
-                         print(f"[DEBUG]   -> RMSD {rmsd:.3f} not better than current best {min_rmsd:.3f}, skipping")
+                         self._debug(f"[DEBUG]   -> RMSD {rmsd:.3f} not better than current best {min_rmsd:.3f}, skipping")
 
                     if update:
                         min_rmsd = rmsd
@@ -1331,11 +1433,11 @@ class ProtoCSP:
                         except:
                             best_entry['parent_space_group'] = "Unknown"
 
-                        print(f"[DEBUG]   -> *** New Best Base Found! {best_entry.get('reduced_formula')} ***")
+                        self._debug(f"[DEBUG]   -> *** New Best Base Found! {best_entry.get('reduced_formula')} ***")
                 else:
-                    print(f"[DEBUG]   -> No valid prototypes could be hydrated")
+                    self._debug(f"[DEBUG]   -> No valid prototypes could be hydrated")
             else:
-                print(f"[DEBUG]   -> No prototypes found for class {anon_formula}")
+                self._debug(f"[DEBUG]   -> No prototypes found for class {anon_formula}")
 
             # Remove smallest element for next iteration
             remaining = [e for e in elements_sorted if e in amounts]
@@ -1344,13 +1446,13 @@ class ProtoCSP:
             removed_el = remaining[0]
             removed_fraction = amounts[removed_el] / sum(amounts.values())
             del amounts[removed_el]
-            print(f"[DEBUG]   -> Removing minority element: {removed_el.symbol} (fraction: {removed_fraction:.3f})")
+            self._debug(f"[DEBUG]   -> Removing minority element: {removed_el.symbol} (fraction: {removed_fraction:.3f})")
 
         if best_entry:
-            print(f"[DEBUG] Reduction: Final best base structure: {best_entry.get('reduced_formula')} with elements {[e.symbol for e in best_elements]}")
+            self._debug(f"[DEBUG] Reduction: Final best base structure: {best_entry.get('reduced_formula')} with elements {[e.symbol for e in best_elements]}")
         else:
-            print(f"[DEBUG] Reduction: WARNING - No suitable base structure found after trying all reduction paths!")
-            print(f"[DEBUG] Reduction: This likely means the database lacks simple structures for these elements.")
+            self._debug(f"[DEBUG] Reduction: WARNING - No suitable base structure found after trying all reduction paths!")
+            self._debug(f"[DEBUG] Reduction: This likely means the database lacks simple structures for these elements.")
 
         return best_entry, best_elements
     
@@ -1370,7 +1472,7 @@ class ProtoCSP:
         min_rmsd = float('inf')
         best_mass_coverage = 0.0
 
-        print(f"[DEBUG] Reduction: Starting with composition {target_comp.reduced_formula}")
+        self._debug(f"[DEBUG] Reduction: Starting with composition {target_comp.reduced_formula}")
 
         for i in range(len(elements_sorted) + 1):
             if not amounts: break
@@ -1381,7 +1483,7 @@ class ProtoCSP:
             dummy_comp = Composition({e: 1.0 for e in amounts.keys()})
             anon_formula = dummy_comp.anonymized_formula
 
-            print(f"[DEBUG] Reduction Step {i}: Testing subset {current_subset_comp.reduced_formula} -> Class {anon_formula} (Coverage: {current_coverage:.1%})")
+            self._debug(f"[DEBUG] Reduction Step {i}: Testing subset {current_subset_comp.reduced_formula} -> Class {anon_formula} (Coverage: {current_coverage:.1%})")
 
             entries = self._get_entries(anon_formula)
 
@@ -1406,13 +1508,13 @@ class ProtoCSP:
                     
                     if not best_entries:
                          update = True
-                         print(f"[DEBUG]   -> First match found (RMSD: {rmsd:.3f}). Setting as baseline.")
+                         self._debug(f"[DEBUG]   -> First match found (RMSD: {rmsd:.3f}). Setting as baseline.")
                     elif is_significant_improvement:
                          update = True
-                         print(f"[DEBUG]   -> Significant RMSD improvement ({min_rmsd:.3f} -> {rmsd:.3f}). Updating.")
+                         self._debug(f"[DEBUG]   -> Significant RMSD improvement ({min_rmsd:.3f} -> {rmsd:.3f}). Updating.")
                     elif (rmsd < min_rmsd) and is_acceptable_mass_loss:
                          update = True
-                         print(f"[DEBUG]   -> Better RMSD ({rmsd:.3f}) with acceptable mass loss. Updating.")
+                         self._debug(f"[DEBUG]   -> Better RMSD ({rmsd:.3f}) with acceptable mass loss. Updating.")
 
                     if update:
                         min_rmsd = rmsd
@@ -1431,7 +1533,7 @@ class ProtoCSP:
                             best_entries.append(entry)
                             
                         formulas = [e.get('reduced_formula') for e in best_entries]
-                        print(f"[DEBUG]   -> *** New Best Bases Found! {formulas} ***")
+                        self._debug(f"[DEBUG]   -> *** New Best Bases Found! {formulas} ***")
 
             # Remove smallest element for next iteration
             remaining = [e for e in elements_sorted if e in amounts]
@@ -1445,7 +1547,7 @@ class ProtoCSP:
         total_atoms = sum(target_comp.values())
         target_num_sites = round(total_atoms)
         
-        print(f"[DEBUG] Grouping: Target sums to {total_atoms:.2f} atoms (~{target_num_sites} sites).")
+        self._debug(f"[DEBUG] Grouping: Target sums to {total_atoms:.2f} atoms (~{target_num_sites} sites).")
         
         search_keys = []
         if 1.9 < target_num_sites < 2.1: search_keys = ["AB"]
@@ -1466,7 +1568,7 @@ class ProtoCSP:
             prototypes_to_try = ranked[:3]
             
             if prototypes_to_try:
-                print(f"[DEBUG] Grouping: Selected top 3 parents for {key}: {[p.get('reduced_formula') for p in prototypes_to_try]}")
+                self._debug(f"[DEBUG] Grouping: Selected top 3 parents for {key}: {[p.get('reduced_formula') for p in prototypes_to_try]}")
 
             for e in prototypes_to_try:
                 proto_entry = self._hydrate_entry(e)
@@ -1493,7 +1595,7 @@ class ProtoCSP:
                     parent_sg = sga.get_space_group_symbol()
                 except Exception:
                     parent_sg = "Unknown"
-                print(f"[DEBUG] Grouping: Trying parent {parent_form} (ID: {parent_id})")
+                self._debug(f"[DEBUG] Grouping: Trying parent {parent_form} (ID: {parent_id})")
                 # BUCKET FILL
                 proto_unique_elements = sorted(proto.composition.elements, key=lambda e: e.X)
                 mapping = {}
@@ -1520,7 +1622,7 @@ class ProtoCSP:
                     final_mix = {el: amt/p_amt for el, amt in bucket_content.items()}
                     mapping[p_el] = final_mix
                     if not success: 
-                        print(f"[DEBUG] Grouping: Failed to fill bucket for {p_el} in {parent_form}")
+                        self._debug(f"[DEBUG] Grouping: Failed to fill bucket for {p_el} in {parent_form}")
                         break
                 
                 if success:
@@ -1573,7 +1675,7 @@ class ProtoCSP:
 
         path_str = "OXIDE/SALT" if is_target_oxide_or_salt else "METAL/ALLOY"
         if len(entries) > 10:
-            print(f"[DEBUG] Ranking: Target is {path_str} (Anion Fraction: {anion_fraction:.2%})")
+            self._debug(f"[DEBUG] Ranking: Target is {path_str} (Anion Fraction: {anion_fraction:.2%})")
 
         scored_entries = []
 
@@ -1650,7 +1752,7 @@ class ProtoCSP:
         if len(scored_entries) > 0:
             top_3 = scored_entries[:3]
             debug_strs = [f"{x[1].get('reduced_formula')}-{x[1].get('id')}(Score={x[0]:.1f})" for x in top_3]
-            print(f"[DEBUG] Ranking: Top candidates -> {', '.join(debug_strs)}")
+            self._debug(f"[DEBUG] Ranking: Top candidates -> {', '.join(debug_strs)}")
 
         return [x[1] for x in scored_entries]
         
@@ -1781,10 +1883,10 @@ class ProtoCSP:
     def _sanity_check(self, struct: Structure, min_dist: Optional[float] = None) -> bool:
         """Checks for density and atomic overlaps."""
         if struct.density < 0.1: 
-            print(f"[DEBUG] Sanity Fail: Density too low ({struct.density:.2f})")
+            self._debug(f"[DEBUG] Sanity Fail: Density too low ({struct.density:.2f})")
             return False
         if struct.density > 60:
-            print(f"[DEBUG] Sanity Fail: Density too high ({struct.density:.2f})")
+            self._debug(f"[DEBUG] Sanity Fail: Density too high ({struct.density:.2f})")
             return False
         
         if struct.num_sites <= 1:
@@ -1798,7 +1900,7 @@ class ProtoCSP:
             min_dist = float(np.min(off_diagonal))
         
         if min_dist < 0.5: 
-            print(f"[DEBUG] Sanity Fail: Atoms overlap too closely ({min_dist:.3f} < 0.5A)")
+            self._debug(f"[DEBUG] Sanity Fail: Atoms overlap too closely ({min_dist:.3f} < 0.5A)")
             return False
         
         return True

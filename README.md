@@ -244,10 +244,14 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 | Argument | Description |
 |----------|-------------|
 | `--min-atoms` | Minimum atoms in supercell (default: 20) |
+| `--max-atoms` | Maximum atoms in generated supercells (default: 1200); lower values can substantially reduce cost for high-throughput solid-solution generation |
+| `--max-composition-mismatch` | Optional maximum allowed target/generated atomic-fraction L1 mismatch; unset by default so approximate candidates are still returned with fidelity warnings |
 | `--randomize-scaling` | Randomize supercell dimensions for diversity |
 | `--symmetrize` | Use rigorous enumeration for high-symmetry ordered structures |
+| `--site-map` | JSON assignment of target elements to host sublattices, e.g. `'{"Ni": "Fe"}'`; values may be weighted objects such as `'{"Te": {"Sb": 3, "I": 2}}'` to split one element over sublattices |
 | `--base-cif` | Use a manual CIF file as structural base |
 | `--save-cif` | Save generated structures as CIF files |
+| `--skip-symmetry-analysis` | Skip final spglib symmetry analysis for faster high-throughput generation; space-group and centrosymmetry metadata will then be unavailable |
 | `--verbose` | Print detailed progress information |
 
 ### MLIP Options
@@ -275,8 +279,8 @@ When exploring solid solutions to relieve geometric frustration, ProtoCSP takes 
 To explore new chemical spaces without known starting structures, ProtoCSP queries the LeMat-Bulk dataset:
 
 1.  **Retrieval:** Searches an indexed library of anonymized stoichiometries.
-2.  **Chemical Substitution:** Maps elements based on Pauling electronegativity rankings to ensure chemical plausibility (cations to cation sites).
-3.  **Scaling & Validation:** Scales lattice vectors isotropically based on covalent radii to prevent overlap and performs rigorous density verifications.
+2.  **Chemical Substitution:** Uses fast heuristic element mapping (largely Pauling electronegativity and prototype-family similarity) to construct candidate substitutions. This is a speed-oriented hypothesis-generation step, not proof of oxidation-state or crystallographic-site correctness.
+3.  **Scaling & Validation:** Scales substituted lattice vectors isotropically using atomic-radius heuristics and applies density/overlap sanity checks. Exact unmodified database matches are not rescaled.
 
 -----
 
@@ -291,12 +295,19 @@ For each candidate, ProtoCSP reports:
   * Parent space group
   * Final space group (after generation)
   * Volume (Å³)
+  * Composition-fidelity tier and target/generated-composition mismatch
+  * Machine-readable warnings (for example, large supercells or multiple exact database candidates)
   * Energy per atom & Formation energy per atom (if `--mlip` is enabled)
 
 ### Files Generated
 
   * **CIF files:** Optional output for visualization (VESTA) or external workflows.
-  * **JSON summary:** MLIP evaluation results with energies, physical metrics, and rankings.
+  * **Generation metadata JSON:** Always written as `<composition>_generation_metadata.json`. It records run settings, generation method, parent prototype, composition mismatch, exact-candidate multiplicity, symmetry/centrosymmetry facts, and warnings for every candidate.
+  * **MLIP JSON summary:** Additional MLIP evaluation results with energies, physical metrics, and rankings when `--mlip` is enabled.
+
+### Interpreting fidelity metadata
+
+ProtoCSP distinguishes composition fidelity from experimental phase certainty. A `Database Exact Match` preserves the database geometry and means that the chemical composition exists in the prototype database; it does **not** prove that the selected polymorph is the experimentally measured phase. When several exact database candidates exist, the output records `exact_candidate_count`, `exact_candidate_rank`, and the current energy-based selection rule. For solid solutions, prototype-transferred or ordered approximants should be interpreted as hypotheses: inspect `composition_l1_mismatch`, `method_family`, supercell size, and warnings before using them for structure-sensitive property prediction. For piezoelectric or other symmetry-constrained applications, use `structural_facts.is_centrosymmetric` as a cheap consistency check; filtering remains application-specific and is not imposed by default.
 
 -----
 
