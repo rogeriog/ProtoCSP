@@ -236,6 +236,18 @@ def evaluate_candidates_with_mlip(candidates: List[dict], calc, engine: str, do_
     
     print(f"\n[INFO] Computing energies for {len(candidates)} candidates (Relaxation: {do_relax})...")
     for i, entry in enumerate(candidates):
+        # ASE does not support partial occupancies, so fractional-occupancy
+        # candidates (--allow-disordered output) cannot be evaluated or relaxed.
+        if not entry['structure'].is_ordered:
+            print(f"  [WARNING] Candidate {i+1} has fractional occupancies (disordered output). "
+                  f"Skipping MLIP evaluation; order it first (e.g. without --allow-disordered).")
+            entry['total_energy'] = None
+            entry['energy_per_atom'] = None
+            entry['formation_energy_per_atom'] = None
+            entry.setdefault('warnings', [])
+            if 'mlip_skipped_disordered_occupancy' not in entry['warnings']:
+                entry['warnings'].append('mlip_skipped_disordered_occupancy')
+            continue
         try:
             # Convert pymatgen Structure to ASE Atoms
             atoms = adapter.get_atoms(entry['structure'])
