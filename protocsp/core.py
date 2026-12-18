@@ -365,8 +365,9 @@ class ProtoCSP:
             count_trans = 0
             for e in ranked_entries[:limit_transmute]:
                 parent = self._hydrate_entry(e)
+                if not parent:
+                    continue
                 print(e['id'], e['energy_per_atom'], parent['reduced_formula'])
-                if not parent: continue
                 
                 candidate = self._transmute_structure(parent, target_comp)
                 if candidate:
