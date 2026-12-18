@@ -52,19 +52,59 @@ def test_configuration_estimate_scales_up():
 
 
 @pytest.mark.skipif(not enumlib_available(), reason="enumlib binaries not installed")
-def test_grouping_small_case_uses_enumlib():
-    """A tractable composition-only target must still be ordered by enumlib."""
+def test_grouping_symmetrize_uses_enumlib():
+    """With explicit symmetrize=True, a tractable composition-only target must be enumlib-ordered."""
     nacl = Structure.from_spacegroup(
         "Fm-3m", Lattice.cubic(5.64), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]
     )
     library = {"AB": [{"structure": nacl, "id": "nacl", "reduced_formula": "NaCl",
                        "energy_per_atom": -3.0, "nsites": 2}]}
     candidates = ProtoCSP(library, check_symmetry=False).generate(
-        "K0.5Na0.5Cl", top_k=1, min_atoms=8, sqs=False
+        "K0.5Na0.5Cl", top_k=1, min_atoms=8, sqs=False, symmetrize=True
     )
     assert candidates
+    assert "Enumlib" in candidates[0]["method"]
+    assert candidates[0]["structure"].is_ordered
+
+
+def test_grouping_default_is_fps_not_enumlib():
+    """Default grouping must use fast FPS ordering and never pay the enumlib subprocess tax."""
+    nacl = Structure.from_spacegroup(
+        "Fm-3m", Lattice.cubic(5.64), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]]
+    )
+    library = {"AB": [{"structure": nacl, "id": "nacl", "reduced_formula": "NaCl",
+                       "energy_per_atom": -3.0, "nsites": 2}]}
+    start = time.time()
+    candidates = ProtoCSP(library, check_symmetry=False).generate(
+        "K0.5Na0.5Cl", top_k=1, min_atoms=8, sqs=False
+    )
+    elapsed = time.time() - start
+    assert candidates
+    assert "Enumlib" not in candidates[0]["method"]
     assert "SQS" not in candidates[0]["method"]
     assert candidates[0]["structure"].is_ordered
+    # enumlib would cost several seconds of subprocess time on this exact case.
+    assert elapsed < 3.0
+
+
+def test_fps_ordering_deterministic_and_diverse():
+    """FPS ordering must reproduce across runs and diversify across attempts."""
+    fractions = {"K": 0.5, "Na": 0.5}
+    disordered = make_mixed_structure(4, fractions)
+    pcsp = ProtoCSP({}, check_symmetry=False)
+
+    first, method = pcsp._order_disordered_structure(disordered.copy(), sqs=False, return_method=True)
+    second, _ = pcsp._order_disordered_structure(disordered.copy(), sqs=False, return_method=True)
+    assert method == "fps"
+    assert first and second
+    seq = lambda s: tuple(site.specie.symbol for site in s)
+    assert seq(first[0]) == seq(second[0])  # reproducible
+    assert all(s.is_ordered for s in first)
+    # exact 50/50 fraction preservation (the ordering supercell is expanded, so
+    # absolute counts scale up but fractions must not drift)
+    comp = first[0].composition
+    assert comp.get_atomic_fraction("K") == pytest.approx(0.5)
+    assert comp.get_atomic_fraction("Na") == pytest.approx(0.5)
 
 
 @pytest.mark.skipif(not enumlib_available(), reason="enumlib binaries not installed")
@@ -79,7 +119,7 @@ def test_grouping_explosive_space_skips_enumlib_quickly():
 
     pcsp = ProtoCSP({}, check_symmetry=False)
     start = time.time()
-    structures, method = pcsp._order_disordered_structure(disordered, sqs=False, return_method=True)
+    structures, method = pcsp._order_disordered_structure(disordered, sqs=False, symmetrize=True, return_method=True)
     elapsed = time.time() - start
     assert method != "enumlib"
     assert structures
@@ -109,7 +149,7 @@ def test_symmetrize_completes_with_timeout():
         )
 
 
-def test_grouping_fallback_produces_ordered_output():
+def test_grouping_default_produces_ordered_output():
     """Even with enumlib absent/capped, ordering must produce a definite arrangement."""
     fractions = {"K": 0.5, "Na": 0.5}
     disordered = make_mixed_structure(2, fractions)

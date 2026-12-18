@@ -249,8 +249,8 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 | `--max-atoms` | Maximum atoms in generated supercells (default: 1200); lower values can substantially reduce cost for high-throughput solid-solution generation |
 | `--max-composition-mismatch` | Optional maximum allowed target/generated atomic-fraction L1 mismatch; unset by default so approximate candidates are still returned with fidelity warnings |
 | `--randomize-scaling` | Randomize supercell dimensions for diversity |
-| `--symmetrize` | Use rigorous enumeration for high-symmetry ordered structures |
-| `--sqs` | Use sqsgenerator special-quasirandom ordering for substitutional solid solutions. It also applies to grouping-based ordering for composition-only fractional targets when enumlib cannot integralize the occupancies |
+| `--symmetrize` | Use enumlib exhaustive enumeration (ordered, Ewald-ranked arrangements) in both doping and grouping paths instead of the default farthest-point sampling. Costs seconds per structure even when trivial, so it is intended for small careful batches rather than high-throughput generation |
+| `--sqs` | Use sqsgenerator special-quasirandom ordering for substitutional solid solutions, including grouping-based ordering for composition-only fractional targets. Models a random alloy; use only when the real material is disordered |
 | `--allow-disordered` | Permit fractional-occupancy output from the doping path instead of ordering substitutions. Such structures are useful for analysis or ordering workflows, but are not valid relaxation/DFT inputs |
 | `--site-map` | JSON assignment of target elements to host sublattices, e.g. `'{"Ni": "Fe"}'`; values may be weighted objects such as `'{"Te": {"Sb": 3, "I": 2}}'` to split one element over sublattices |
 | `--base-cif` | Use a manual CIF file as structural base |

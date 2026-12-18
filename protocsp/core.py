@@ -417,7 +417,8 @@ class ProtoCSP:
         t_group = time.time()
         mixed_candidates = self._attempt_generalized_grouping(
             target_comp, sqs=sqs, sqs_mode=sqs_mode,
-            sqs_iterations=sqs_iterations, sqs_seed=sqs_seed)
+            sqs_iterations=sqs_iterations, sqs_seed=sqs_seed,
+            symmetrize=symmetrize)
         self._debug(f"[DEBUG] Strategy 2 generated {len(mixed_candidates)} candidates in {time.time()-t_group:.4f}s")
         
         if mixed_candidates:
@@ -1829,7 +1830,8 @@ class ProtoCSP:
         return best_entries, best_elements
     def _attempt_generalized_grouping(self, target_comp: Composition, sqs: bool = False,
                                       sqs_mode: str = 'random', sqs_iterations: int = 100000,
-                                      sqs_seed: Optional[int] = None) -> List[Dict[str, Any]]:
+                                      sqs_seed: Optional[int] = None,
+                                      symmetrize: bool = False) -> List[Dict[str, Any]]:
         """Handles complex mixing. Returns list of hydrated entries with METADATA."""
         
         total_atoms = sum(target_comp.values())
@@ -1926,9 +1928,11 @@ class ProtoCSP:
                         sqs_iterations=sqs_iterations,
                         sqs_seed=sqs_seed,
                         sublattice_labels=sublattice_labels,
+                        symmetrize=symmetrize,
                         return_method=True,
                     )
-                    method_suffix = '; SQS' if ordering_method == 'sqs' else ''
+                    ordering_labels = {'sqs': '; SQS', 'enumlib': '; Enumlib'}
+                    method_suffix = ordering_labels.get(ordering_method, '')
 
                     for s in ordered_list:
                         candidates.append({
@@ -2055,6 +2059,59 @@ class ProtoCSP:
         return [x[1] for x in scored_entries]
         
     
+    def _fps_order_supercell(self, s_super: Structure, site_groups: Dict, n_results: int = 3) -> List[Structure]:
+        """Order a supercell in-place style using farthest-point sampling per sublattice.
+
+        Within each mixed site group, species are assigned in ascending count order
+        (minorities first, since spreading matters most for them). Each atom is
+        placed at the not-yet-assigned site maximizing the minimum distance to
+        same-species atoms already placed, matching the doping path's FPS logic.
+        The first site of each species is chosen with a per-attempt seeded RNG so
+        the returned arrangements are diverse but reproducible across runs.
+        """
+        dist_matrix = s_super.distance_matrix
+        results = []
+        for attempt in range(max(1, n_results)):
+            rng = random.Random(1000 + attempt)
+            s_ordered = s_super.copy()
+            for (_label, comp_key), indices in site_groups.items():
+                if len(comp_key) == 1:
+                    continue
+
+                fractions = {el_sym: occ for el_sym, occ in comp_key}
+                counts = self._integer_counts_from_fractions(fractions, len(indices))
+                available = set(indices)
+
+                for el_sym, count in sorted(counts.items(), key=lambda kv: (kv[1], kv[0])):
+                    # Vectorized max-min placement: min_dists tracks each site's
+                    # minimum distance to the atoms of this species placed so far.
+                    min_dists = np.full(s_ordered.num_sites, np.inf)
+                    placed_any = False
+                    for _ in range(count):
+                        avail = sorted(available)
+                        if not avail:
+                            break
+                        if not placed_any:
+                            chosen = avail[rng.randrange(len(avail))]
+                        else:
+                            avail_arr = np.array(avail)
+                            chosen = int(avail_arr[int(np.argmax(min_dists[avail_arr]))])
+                        s_ordered.replace(chosen, el_sym)
+                        np.minimum(min_dists, dist_matrix[:, chosen], out=min_dists)
+                        placed_any = True
+                        available.discard(chosen)
+            results.append(s_ordered)
+
+        # Deduplicate: small cells can collapse to identical arrangements across attempts.
+        unique = []
+        seen = set()
+        for struct in results:
+            sequence = tuple(site.specie.symbol for site in struct)
+            if sequence not in seen:
+                seen.add(sequence)
+                unique.append(struct)
+        return unique
+
     @staticmethod
     def _estimate_log_enumlib_configurations(disordered_struct: Structure, cell_size: int) -> float:
         """Estimate the log of the raw ordering-configuration count enumlib would face.
@@ -2085,37 +2142,40 @@ class ProtoCSP:
                                     sqs: bool = False, sqs_mode: str = 'random',
                                     sqs_iterations: int = 100000, sqs_seed: Optional[int] = None,
                                     sublattice_labels: Optional[List[str]] = None,
+                                    symmetrize: bool = False,
                                     return_method: bool = False):
         """Order a disordered (fractional-occupancy) structure into an ordered supercell.
 
-        Ordering methods solve different physical problems; the precedence here is
-        deliberate and should not be casually reordered:
+        Ordering methods solve different physical problems; which one runs is
+        deliberate user choice, not an implementation detail:
 
-        1. enumlib enumeration (always tried first): exhaustive, deterministic
-           enumeration of all symmetrically distinct arrangements, ranked by
-           point-charge electrostatic (Ewald) energy. Produces *ordered* structures
-           -- ground-state approximants, typically the highest-symmetry arrangement
-           compatible with the composition. Appropriate for prototype/ground-state
-           searches, which is ProtoCSP's purpose, and deterministic, which matters
-           for reproducibility. Its cost grows combinatorially with cell size and
-           mixed-species count, so it is bounded by ENUMLIB_GROUPING_MAX_RAW_CONFIGS
-           and ENUMLIB_TIMEOUT_MINUTES: without those guards enum.x can hang for
-           hours or write millions of structure files (and if killed mid-run, its
-           scratch directory is never cleaned up).
-        2. SQS ordering (only when ``sqs=True`` and enumlib failed): special
-           quasirandom structures approximate the short-range pair correlations of a
-           *random* solid solution inside a small periodic cell. This is a different
-           physical object, not a cheaper enumeration: it is the right approximant
-           only when the real material is a disordered alloy, which is why it is
-           opt-in rather than default.
-        3. Manual fallback: deterministic sorted-species arrangement with no physical
-           optimality criterion at all. A placeholder ordering used only when both
-           methods above fail or are unavailable; symmetric enough to be usable but
-           physically arbitrary.
+        1. Farthest-Point Sampling (DEFAULT, no flags): spreads each species as far
+           apart as possible within its sublattice. Milliseconds, deterministic,
+           but neither ordered nor random -- an artificially anti-clustered
+           arrangement. Appropriate default for high-throughput generation because
+           it is fast and unbiased toward any particular physical model.
+        2. enumlib enumeration (only when ``symmetrize=True``): exhaustive,
+           deterministic enumeration of symmetrically distinct arrangements, ranked
+           by point-charge electrostatic (Ewald) energy. Produces *ordered*
+           ground-state approximants, physically meaningful mainly for ionic solids
+           -- the point-charge model is nearly meaningless for metallic alloys.
+           Costs seconds per invocation even for trivial cells (subprocess floor),
+           which is why it is NOT the default: in batch generation over thousands
+           of compositions the fixed overhead dominates runtime. Bounded by
+           ENUMLIB_GROUPING_MAX_RAW_CONFIGS and ENUMLIB_TIMEOUT_MINUTES because
+           enum.x can otherwise hang for hours or write millions of structure
+           files (and if killed mid-run, its scratch directory is never cleaned up).
+        3. SQS ordering (only when ``sqs=True``): special quasirandom structures
+           approximate the short-range pair correlations of a *random* solid
+           solution inside a small periodic cell. A different physical object, not
+           a cheaper enumeration: the right approximant only when the real material
+           is a disordered alloy, hence opt-in.
 
-        None of these methods validate the result against experiment. Which method
-        produced a candidate is recorded in its method string (``enumlib``/``sqs``/
-        ``manual``/``disordered``) via ``return_method``.
+        Precedence when several flags are given: symmetrize first, then sqs, with
+        FPS as the final fallback in all failure cases. None of these methods
+        validate the result against experiment. Which method produced a candidate
+        is recorded in its method string (``enumlib``/``sqs``/``fps``/``disordered``)
+        via ``return_method``.
         """
         def pack(structures, method):
             return (structures, method) if return_method else structures
@@ -2123,9 +2183,11 @@ class ProtoCSP:
         # Cap the multiplier so we don't accidentally expand massive base structures
         max_multiplier = max(1, min(4, 80 // disordered_struct.num_sites))
 
-        # --- Attempt 1: Rigorous Enumeration ---
+        # --- Attempt 1: Rigorous Enumeration (opt-in via symmetrize only) ---
         # Try finding the smallest possible supercell that satisfies the fractions.
-        for test_size in range(1, max_multiplier + 1):
+        # Skipped entirely by default: each enumlib invocation costs seconds of
+        # subprocess overhead even when trivial, which dominates batch runtime.
+        for test_size in (range(1, max_multiplier + 1) if symmetrize else ()):
             # The configuration count only grows with cell size, so once it exceeds
             # the cap there is no point trying larger multipliers.
             log_configs = self._estimate_log_enumlib_configurations(disordered_struct, test_size)
@@ -2149,7 +2211,8 @@ class ProtoCSP:
                 # when enum.x times out, or when the binaries are missing entirely.
                 continue
 
-        print("[WARNING] Rigorous enumeration failed at all test sizes. Falling back.")
+        if symmetrize:
+            print("[WARNING] Rigorous enumeration failed at all test sizes. Falling back.")
 
         # Construct the ordering supercell exactly as the historical manual fallback did.
         try:
@@ -2231,33 +2294,11 @@ class ProtoCSP:
             except Exception as e:
                 print(f"[WARNING] SQS ordering failed ({type(e).__name__}: {e}). Falling back to manual ordering.")
 
-        # --- Attempt 3: Manual Python Fallback ---
+        # --- Attempt 3: Farthest-Point Sampling (default and final fallback) ---
         try:
-            s_ordered = s_super.copy()
-            for (_label, comp_key), indices in site_groups.items():
-                if len(comp_key) == 1:
-                    continue
-
-                n_sites = len(indices)
-                atom_pool = []
-                for el_sym, occ in comp_key:
-                    count = int(round(occ * n_sites))
-                    atom_pool.extend([el_sym] * count)
-
-                while len(atom_pool) < n_sites:
-                    atom_pool.append(atom_pool[0])
-                while len(atom_pool) > n_sites:
-                    atom_pool.pop()
-
-                # SORT instead of SHUFFLE for better symmetry
-                atom_pool.sort()
-                for i, el_sym in zip(indices, atom_pool):
-                    s_ordered.replace(i, el_sym)
-
-            return pack([s_ordered], 'manual')
-
+            return pack(self._fps_order_supercell(s_super, site_groups, n_results=3), 'fps')
         except Exception as e:
-            print(f"[ERROR] Manual ordering failed: {e}. Returning disordered structure.")
+            print(f"[ERROR] FPS ordering failed: {e}. Returning disordered structure.")
             return pack([disordered_struct], 'disordered')
 
     def _scale_lattice(self, struct: Structure, return_min_distance: bool = False):

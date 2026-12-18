@@ -477,7 +477,8 @@ def main():
     parser.add_argument('--max-atoms', type=int, default=1200, help='Maximum atoms in generated supercells (default: 1200)')
     parser.add_argument('--max-composition-mismatch', type=float, default=None, help='Optional maximum allowed target/generated atomic-fraction L1 mismatch')
     parser.add_argument('--randomize-scaling', action='store_true', help='Slightly randomize supercell dimensions for more diversity')
-    parser.add_argument('--symmetrize', action='store_true', help='Use rigorous enumeration to find high-symmetry ordered structures instead of farthest-point sampling')
+    parser.add_argument('--symmetrize', action='store_true',
+                        help='Use enumlib exhaustive enumeration (ordered, Ewald-ranked arrangements) instead of the default farthest-point sampling, in both doping and grouping paths. Costs seconds per structure even when trivial; intended for small careful batches, not high-throughput generation')
 
     parser.add_argument('--sqs', action='store_true', help='Use SQS generation for solid solutions')
     parser.add_argument('--sqs-mode', type=str, default='random', choices=['random', 'systematic', 'cluster'], help='SQS generation mode (default: random)')
