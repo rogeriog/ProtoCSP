@@ -18,6 +18,16 @@ import time
 import re
 from pathlib import Path
 
+import pytest
+
+# Integration suite requiring the real LeMat parquet database
+# (lemat_formula_indexed/), which is not part of the repository. Without it
+# these tests would pass vacuously, so skip the whole module honestly instead.
+pytestmark = pytest.mark.skipif(
+    not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_formula_indexed')),
+    reason="requires the lemat_formula_indexed database, not included in the repository",
+)
+
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)

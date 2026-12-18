@@ -5,10 +5,21 @@ Quick test to verify both fixes:
 2. Steel composition handling
 """
 
+import os
 import sys
+
+import pytest
+
 sys.path.append('.')
 
-from core import ProtoCSP
+# Integration test requiring the real LeMat parquet database, which is not part
+# of the repository. Skipped unless the database folder is present locally.
+pytestmark = pytest.mark.skipif(
+    not os.path.exists(os.path.join(os.path.dirname(__file__), '..', 'lemat_formula_indexed')),
+    reason="requires the lemat_formula_indexed database, not included in the repository",
+)
+
+from protocsp.core import ProtoCSP
 import time
 
 def test_perovskite():
