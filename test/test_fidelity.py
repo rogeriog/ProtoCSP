@@ -99,6 +99,16 @@ def test_foreign_base_elements_do_not_raise_and_foreign_candidates_are_rejected(
     assert csp._finalize_candidates([foreign], 1, target_comp=target) == []
 
 
+def test_substitution_reallocates_when_preferred_host_capacity_is_exhausted():
+    seed()
+    base = Structure(
+        Lattice.cubic(5.0), ["Fe"] * 9 + ["Ni"],
+        [[i % 2 * 0.4, (i // 2) % 2 * 0.4, i // 4 * 0.2] for i in range(10)])
+    cands = ProtoCSP({})._generate_doped_structure(
+        entry(base), [Element("Fe")], Composition("Cu0.5Ag0.5"), min_atoms=10, top_k=1)
+    assert cands[0]["structure"].composition.reduced_composition == Composition("CuAg").reduced_composition
+
+
 def test_transmutation_validation_and_parent_space_group():
     csp = ProtoCSP({})
     mg6o = Structure(

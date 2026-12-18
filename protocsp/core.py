@@ -916,8 +916,31 @@ class ProtoCSP:
                 excess_hosts.setdefault(target_host, 0)
                 print(f"[WARNING] No excess host sites remain for {dopant.symbol}; using {target_host.symbol} as a fallback.")
 
-            excess_hosts[target_host] -= count
-            substitution_tasks.append((dopant, target_host, count))
+            if forced:
+                excess_hosts[target_host] -= count
+                substitution_tasks.append((dopant, target_host, count))
+            else:
+                remaining = count
+                fallback_hosts = sorted(
+                    [h for h in positive_excess_hosts() if h != target_host],
+                    key=lambda h: (getattr(h, 'group', -1) != getattr(dopant, 'group', -2), abs(h.X - dopant.X))
+                )
+                for host in [target_host] + fallback_hosts:
+                    capacity = max(0, excess_hosts.get(host, 0))
+                    n = min(remaining, capacity)
+                    if n <= 0:
+                        continue
+                    excess_hosts[host] -= n
+                    substitution_tasks.append((dopant, host, n))
+                    remaining -= n
+                    if n != count:
+                        self._debug(f"[DEBUG] Doping: {n} {dopant.symbol} -> {host.symbol} (capacity-limited).")
+                    if remaining == 0:
+                        break
+                if remaining:
+                    excess_hosts[target_host] -= remaining
+                    substitution_tasks.append((dopant, target_host, remaining))
+                    print(f"[WARNING] Insufficient excess host capacity for {dopant.symbol}; composition may be approximate.")
 
         # 5. Targeted Substitution (Symmetrized, SQS, or Farthest-Point)
         if substitution_tasks:
