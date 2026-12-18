@@ -14,6 +14,8 @@ test_perov2/
 test_polyatomic/
 test/test_outputs/
 test/test_cif_output/
+/test_outputs/
+/test_cif_output/
 test/test_surface_outputs*/
 
 ## Run artifacts — never commit these
