@@ -3,7 +3,6 @@ import sys
 import shutil
 import tempfile
 import subprocess
-import logging
 import re
 import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
