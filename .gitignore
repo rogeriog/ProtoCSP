@@ -2,14 +2,28 @@ concatall_pyfiles.py
 concatenated_ProtoCSP_summary.txt
 lemat_database_scripts/lemat_id_index.pkl
 __pycache__
+.pytest_cache/
 
-## LeMat indexed database
+## LeMat indexed database (large, download separately)
 lemat_formula_indexed/
 lemat_parquet_files/
 
+## Generation output directories
 generated_structures/
 test_perov/
 test_perov2/
 test_polyatomic/
-*.cif
-log_test_protocsp.txt
+test/test_outputs/
+test/test_cif_output/
+test/test_surface_outputs*/
+
+## Run artifacts — never commit these
+*.log
+*.out
+log_*.txt
+mlip_energies.json
+*_generation_metadata.json
+
+## Note: *.cif is intentionally NOT ignored. Fixture and reference CIFs are
+## legitimate tracked citizens; generated CIFs are excluded by the output
+## directory rules above.
