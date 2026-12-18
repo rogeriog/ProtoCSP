@@ -161,26 +161,31 @@ class ProtoCSP:
 
     def _hydrate_entry(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Ensures the 'structure' key in the entry dict is a Pymatgen Object.
-        Returns the modified dictionary (metadata preserved).
+        Ensures the 'structure' key in a copied entry dict is a Pymatgen object.
+        The library cache entry and its cached Structure are never mutated.
         """
+        hydrated = dict(entry)
         if 'structure' in entry:
-            if isinstance(entry['structure'], dict):
-                try:
-                    entry['structure'] = Structure.from_dict(entry['structure'])
-                except Exception:
+            try:
+                if isinstance(entry['structure'], dict):
+                    hydrated['structure'] = Structure.from_dict(entry['structure'])
+                elif isinstance(entry['structure'], Structure):
+                    hydrated['structure'] = entry['structure'].copy()
+                else:
                     return None
-            return entry
+                return hydrated
+            except Exception:
+                return None
 
         if '_parquet_lattice' in entry:
             try:
-                entry['structure'] = Structure(
-                    lattice=entry.pop('_parquet_lattice'),
-                    species=entry.pop('_parquet_species'),
-                    coords=entry.pop('_parquet_coords'),
+                hydrated['structure'] = Structure(
+                    lattice=hydrated.pop('_parquet_lattice'),
+                    species=hydrated.pop('_parquet_species'),
+                    coords=hydrated.pop('_parquet_coords'),
                     coords_are_cartesian=True,
                 )
-                return entry
+                return hydrated
             except Exception:
                 return None
         return None
@@ -230,7 +235,7 @@ class ProtoCSP:
                 print("[DEBUG] Manual base is an EXACT match. Returning as is.")
                 base_entry['method'] = 'Manual Base (Exact Match)'
                 guesses.append(base_entry)
-                return self._finalize_candidates(guesses, top_k)
+                return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
             # 2. CHECK FOR SIMPLE TRANSMUTATION (1-to-1 element mapping; cannot split an element)
             elif (len(manual_base_struct.composition.elements) == len(target_comp.elements)
@@ -240,7 +245,7 @@ class ProtoCSP:
                 if candidate:
                     candidate['method'] = 'Manual Base (Transmuted)'
                     guesses.append(candidate)
-                    return self._finalize_candidates(guesses, top_k)
+                    return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
             # 3. FALLBACK TO DOPING
             print("[DEBUG] Manual base requires complex doping/alloying...")
@@ -307,7 +312,7 @@ class ProtoCSP:
             else:
                 print(f"[WARNING] Failed to generate valid structures from the manual base.")
                 
-            return self._finalize_candidates(guesses, top_k)
+            return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
         
         t_load = time.time()
         entries = self._get_entries(anon_formula)
@@ -338,20 +343,26 @@ class ProtoCSP:
                 # --- FIX: Explicitly sort by Energy (Lowest is best) ---
                 # We use 999.0 for entries with no energy so they go to the bottom
                 print([[entry['id'], entry['energy_per_atom']] for entry in exact_matches_entries])
-                exact_matches_entries.sort(key=lambda x: x.get('energy_per_atom') or 999.0)
+                exact_matches_entries.sort(
+                    key=lambda x: x.get('energy_per_atom') if x.get('energy_per_atom') is not None else math.inf
+                )
 
                 limit_exact = top_k * 2
                 processing_subset = exact_matches_entries[:limit_exact]
+                exact_candidate_count = len(exact_matches_entries)
                 
                 hydrated_candidates = []
-                for e in processing_subset:
+                for rank, e in enumerate(processing_subset, start=1):
                     hydrated = self._hydrate_entry(e)
                     if hydrated: 
                         hydrated['method'] = 'Database Exact Match'
+                        hydrated['exact_candidate_count'] = exact_candidate_count
+                        hydrated['exact_candidate_rank'] = rank
+                        hydrated['exact_candidate_selection'] = 'lowest_energy_per_atom_first'
                         hydrated_candidates.append(hydrated)
                 
                 print(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
-                return self._finalize_candidates(hydrated_candidates, top_k)
+                return self._finalize_candidates(hydrated_candidates, top_k, target_comp=target_comp)
             else:
                 if len(entries) > 0:
                     examples = [e.get('reduced_formula', 'N/A') for e in entries[:5]]
@@ -378,7 +389,7 @@ class ProtoCSP:
             print(f"[DEBUG] Strategy 1 generated {count_trans} candidates in {time.time()-t_trans:.4f}s")
             
             if guesses:
-                return self._finalize_candidates(guesses, top_k)
+                return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
         # --- Strategy 2: Generalized Grouping ---
         print(f"[DEBUG] Strategy 2: Attempting generalized grouping...")
@@ -388,7 +399,7 @@ class ProtoCSP:
         
         if mixed_candidates:
             guesses.extend(mixed_candidates)
-            return self._finalize_candidates(guesses, top_k)
+            return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
         # --- Strategy 3: Recursive Reduction ---
         print(f"[DEBUG] Strategy 3: Recursive Reduction/Doping...")
@@ -446,56 +457,60 @@ class ProtoCSP:
 
         print(f"[DEBUG] Strategy 3 finished in {time.time()-t_red:.4f}s")
         print(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
-        return self._finalize_candidates(guesses, top_k)
+        return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
         
-    def _finalize_candidates(self, candidates: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
+    def _finalize_candidates(self, candidates: List[Dict[str, Any]], top_k: int,
+                             target_comp: Optional[Composition] = None) -> List[Dict[str, Any]]:
         """
-        Scale, Validate, and Deduplicate results.
-        Operates on Dictionaries.
+        Scale, validate, and deduplicate results without mutating source entries.
         """
         valid_candidates = []
         seen_hashes = set()
+        target_symbols = {e.symbol for e in target_comp.elements} if target_comp is not None else None
         
         print(f"[DEBUG] Finalizing {len(candidates)} candidates...")
         
         for entry in candidates:
             struct = entry['structure']
+            method = entry.get('method', '')
+
+            if target_symbols is not None:
+                foreign = {getattr(e, 'symbol', str(e)) for e in struct.composition.elements} - target_symbols
+                if foreign:
+                    print(f"[DEBUG] Rejecting {entry.get('id', 'candidate')}: foreign elements {sorted(foreign)}")
+                    continue
+
+            preserve_parent_geometry = method in {'Database Exact Match', 'Manual Base (Exact Match)'}
+            scaled_min_dist = None
+            if preserve_parent_geometry:
+                scaled_struct = struct.copy()
+            else:
+                scaled_struct, scaled_min_dist = self._scale_lattice(struct.copy(), return_min_distance=True)
             
-            # 1. Scale Lattice (Update structure in place or new object)
-            scaled_struct = self._scale_lattice(struct)
-            
-            # 2. Sanity Check
-            if self._sanity_check(scaled_struct):
+            if self._sanity_check(scaled_struct, min_dist=scaled_min_dist):
                 try:
                     sg = scaled_struct.get_space_group_info()[0]
                 except:
                     sg = "Unknown"
                 
-                # --- NEW: Structural Fingerprint for Permutations ---
-                # This multiplies the atomic number (Z) of each atom by its coordinates.
-                # If two different elements swap places, this number changes, 
-                # allowing us to tell FPS permutations apart before volume relaxation!
                 try:
                     struct_fp = round(sum(site.specie.Z * sum(site.frac_coords) for site in scaled_struct), 2)
                 except:
                     struct_fp = 0.0
                 
-                # Deduplication Hash
                 comp_vol_hash = (
                     scaled_struct.composition.formula, 
                     round(scaled_struct.volume, 2), 
                     round(scaled_struct.density, 3),
                     scaled_struct.num_sites,
                     sg,
-                    struct_fp  # <--- Added fingerprint
+                    struct_fp
                 )
                 
                 if comp_vol_hash not in seen_hashes:
-                    # Update the entry with the scaled structure
                     final_entry = entry.copy()
                     final_entry['structure'] = scaled_struct
                     final_entry['space_group'] = sg
-                    
                     valid_candidates.append(final_entry)
                     seen_hashes.add(comp_vol_hash)
         
@@ -538,6 +553,9 @@ class ProtoCSP:
         try:
             new_struct = parent_struct.copy()
             new_struct.replace_species(species_map)
+            if new_struct.composition.reduced_composition != target_comp.reduced_composition:
+                print(f"[DEBUG] Transmutation rejected: {new_struct.composition.reduced_formula} != {target_comp.reduced_formula}")
+                return None
             
             # Create new wrapper
             new_entry = {
@@ -545,7 +563,7 @@ class ProtoCSP:
                 'id': f"transmuted_from_{parent_entry.get('id', 'unknown')}",
                 'parent_id': parent_entry.get('id'),
                 'parent_formula': parent_entry.get('reduced_formula'),
-                'parent_space_group': parent_entry.get('spacegroup'),
+                'parent_space_group': (parent_entry.get('parent_space_group') or parent_entry.get('space_group') or parent_entry.get('spacegroup')),
                 'energy_per_atom': None, # Invalidate energy
                 'method': 'Transmutation'
             }
@@ -1718,20 +1736,21 @@ class ProtoCSP:
             return [disordered_struct]
     
 
-    def _scale_lattice(self, struct: Structure) -> Structure:
+    def _scale_lattice(self, struct: Structure, return_min_distance: bool = False):
         """Scales lattice using average atomic radius. Handles disordered structures safely."""
         radii = []
         for s in struct:
             if s.is_ordered:
-                if s.specie.atomic_radius: radii.append(s.specie.atomic_radius)
+                if s.specie.atomic_radius: radii.append(float(s.specie.atomic_radius))
             else:
                 try:
-                    avg_r = sum(el.atomic_radius * amt for el, amt in s.species.items() if el.atomic_radius)
+                    avg_r = sum(float(el.atomic_radius) * amt for el, amt in s.species.items() if el.atomic_radius)
                     total_occ = sum(s.species.values())
                     if total_occ > 0: radii.append(avg_r / total_occ)
                 except Exception: continue
 
-        if not radii: return struct
+        if not radii:
+            return (struct, None) if return_min_distance else struct
         
         avg_radius = np.mean(radii)
         estimated_packing = 0.60 
@@ -1741,23 +1760,26 @@ class ProtoCSP:
         if ideal_total_vol > struct.volume:
             struct.scale_lattice(ideal_total_vol)
             
-        distances = struct.distance_matrix.flatten()
-        non_zero_dists = distances[distances > 1e-5]
-        
-        if len(non_zero_dists) > 0:
-            min_dist = np.min(non_zero_dists)
-            min_allowed_dist = max(0.8, avg_radius * 0.5)
-            if min_dist < min_allowed_dist:
-                scale_factor = min_allowed_dist / min_dist
-                scale_factor = min(scale_factor, 2.0)
-                new_volume = struct.volume * (scale_factor ** 3)
-                struct.scale_lattice(new_volume)
+        final_min_dist = None
+        if struct.num_sites > 1:
+            distances = struct.distance_matrix
+            off_diagonal = distances[~np.eye(struct.num_sites, dtype=bool)]
+            if len(off_diagonal):
+                min_dist = float(np.min(off_diagonal))
+                final_min_dist = min_dist
+                min_allowed_dist = max(0.8, avg_radius * 0.5)
+                if 1e-12 < min_dist < min_allowed_dist:
+                    scale_factor = min_allowed_dist / min_dist
+                    scale_factor = min(scale_factor, 2.0)
+                    new_volume = struct.volume * (scale_factor ** 3)
+                    struct.scale_lattice(new_volume)
+                    final_min_dist = min_dist * scale_factor
+        if return_min_distance:
+            return struct, final_min_dist
         return struct
 
-    def _sanity_check(self, struct: Structure) -> bool:
+    def _sanity_check(self, struct: Structure, min_dist: Optional[float] = None) -> bool:
         """Checks for density and atomic overlaps."""
-        
-        # 1. Density Check
         if struct.density < 0.1: 
             print(f"[DEBUG] Sanity Fail: Density too low ({struct.density:.2f})")
             return False
@@ -1765,21 +1787,22 @@ class ProtoCSP:
             print(f"[DEBUG] Sanity Fail: Density too high ({struct.density:.2f})")
             return False
         
-        if struct.num_sites <= 1: return True
-            
-        distances = struct.distance_matrix.flatten()
-        non_zero_dists = distances[distances > 1e-5]
+        if struct.num_sites <= 1:
+            return True
+
+        if min_dist is None:
+            distances = struct.distance_matrix
+            off_diagonal = distances[~np.eye(struct.num_sites, dtype=bool)]
+            if len(off_diagonal) == 0:
+                return True
+            min_dist = float(np.min(off_diagonal))
         
-        if len(non_zero_dists) == 0: return True
-            
-        min_dist = np.min(non_zero_dists)
-        
-        # 2. Overlap Check
         if min_dist < 0.5: 
             print(f"[DEBUG] Sanity Fail: Atoms overlap too closely ({min_dist:.3f} < 0.5A)")
             return False
         
         return True
+
     def _get_ratios_from_anon(self, anon_str: str) -> List[float]:
         matches = re.findall(r'([A-Z])(\d*)', anon_str)
         counts = []
