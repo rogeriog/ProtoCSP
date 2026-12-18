@@ -486,6 +486,9 @@ def main():
     parser.add_argument('--sqs-seed', type=int, default=None, help='Optional RNG seed for deterministic SQS generation')
     parser.add_argument('--allow-disordered', action='store_true',
                         help='Allow fractional-occupancy disordered output from the doping path instead of ordering substitutions')
+    parser.add_argument('--seed', type=int, default=0,
+                        help='RNG seed for supercell sizing and dopant placement (default: 0, deterministic). '
+                             'Use -1 to restore non-deterministic run-to-run diversity')
     parser.add_argument('--site-map', type=str, default=None,
                         help='JSON dopant-to-host assignment, e.g. \'{"Ni": "Fe"}\' or \'{"Te": {"Sb": 3, "I": 2}}\'')
 
@@ -582,6 +585,7 @@ def main():
         sqs_seed=args.sqs_seed,
         output_disordered=args.allow_disordered,
         site_map=site_map,
+        seed=None if args.seed is not None and args.seed < 0 else args.seed,
     )
     generation_time = time.time() - start_time
     for entry in candidates:

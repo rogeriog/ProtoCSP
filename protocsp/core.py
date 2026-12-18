@@ -222,15 +222,23 @@ class ProtoCSP:
                  randomize_scaling: bool = False, manual_base_struct: Optional[Structure] = None, manual_base_id: str = "",
                  symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
                  sqs_seed: Optional[int] = None, output_disordered: bool = False,
-                 site_map: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                 site_map: Optional[Dict[str, Any]] = None, seed: Optional[int] = 0) -> List[Dict[str, Any]]:
         """
         Main entry point. Generates candidates.
         site_map: optional {dopant symbol: host symbol} forcing which base sublattice each
             dopant substitutes (overrides the periodic-group / electronegativity guess).
             A value may also be {host symbol: weight} to split one element over several
             sublattices in proportion to the weights (e.g. Tl on both A and B sites).
+        seed: seeds the RNGs driving supercell-size multipliers, farthest-point dopant
+            placement, and interstitial insertion. Defaults to 0 so generation is
+            reproducible across runs; candidates within one run still differ from each
+            other because the RNG sequence advances between attempts. Pass None to
+            restore non-deterministic run-to-run diversity.
         Returns: List of Dictionaries [{'structure': S, 'id': '...', 'energy_per_atom': ...}, ...]
         """
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed % (2 ** 31))
         t0 = time.time()
         target_comp = Composition(target_composition_str)
         target_reduced_formula = target_comp.reduced_formula

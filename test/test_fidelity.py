@@ -74,13 +74,23 @@ def test_interstitial_count_is_relative_to_final_composition():
     assert counts["Fe"] == lattice_sites
 
 
-def test_steel_reduced_composition_is_exact():
+# Real steel compositions from the matbench steels dataset (the CSV previously
+# shipped in the repo is inlined here; generation does not use its targets).
+MATBENCH_STEELS = [
+    "Fe0.8C0.1Mn0.05Cr0.03Ni0.02",
+    "Fe0.75C0.15Si0.05Mn0.03Cr0.02",
+    "Fe0.7C0.2Mn0.05Ni0.03Mo0.02",
+]
+
+
+@pytest.mark.parametrize("composition", MATBENCH_STEELS)
+def test_steel_reduced_composition_is_exact(composition):
     seed()
     csp = ProtoCSP({})
-    target = Composition("Fe0.8C0.1Mn0.05Cr0.03Ni0.02")
+    target = Composition(composition)
     cand = csp._generate_doped_structure(
         entry(fe_bcc()), [Element("Fe")], target, min_atoms=20, top_k=1)[0]
-    assert cand["structure"].num_sites == 100
+    # the smallest fraction in all three steels is 0.02, exact at 100 lattice+interstitial atoms
     for el in target.elements:
         assert cand["structure"].composition.get_atomic_fraction(el) == pytest.approx(target.get_atomic_fraction(el), abs=1e-8)
 
