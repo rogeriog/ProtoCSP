@@ -51,6 +51,14 @@ ENUMLIB_TIMEOUT_MINUTES = 2.0            # grouping ordering: implicit, high-thr
 ENUMLIB_SYMMETRIZE_TIMEOUT_MINUTES = 5.0  # --symmetrize doping: explicit opt-in, larger budget acceptable
 ENUMLIB_GROUPING_MAX_RAW_CONFIGS = 20_000
 
+# SQS supercell floor. Quasirandom ordering is meaningless when a minority species
+# has fewer than two atoms on its sublattice (there is nothing to optimize), and
+# small low-symmetry cells can make sqsgenerator return empty result packs outright.
+# In sqs mode the lattice-site target is therefore raised until the rarest lattice
+# species reaches at least this many atoms. No absolute size floor is imposed:
+# small cells that sqsgenerator handles fine stay small and cheap.
+SQS_MINORITY_ATOM_TARGET = 2
+
 
 def _pymatgen_to_lemat_anon(anon: str) -> str:
     """Convert pymatgen anonymized formula to LeMat parquet format.
@@ -1018,6 +1026,17 @@ class ProtoCSP:
         valid_fractions = [f for f in lattice_fractions.values() if f > 0]
         min_fraction = min(valid_fractions) if valid_fractions else 1.0
         needed_atoms = int(math.ceil(1.0 / min_fraction))
+        if sqs:
+            # A single minority atom per sublattice leaves no pair correlations to
+            # optimize, and tiny cells can fail inside sqsgenerator outright, so
+            # scale up until the rarest lattice species is non-trivial. This only
+            # raises the floor; larger user min_atoms still win, and MAX_ATOMS caps it.
+            sqs_needed = int(math.ceil(SQS_MINORITY_ATOM_TARGET / min_fraction))
+            if sqs_needed > self.MAX_ATOMS:
+                print(f"[WARNING] SQS minority target would require {sqs_needed} lattice atoms, "
+                      f"beyond --max-atoms ({self.MAX_ATOMS}); correlations will be underresolved.")
+                sqs_needed = self.MAX_ATOMS
+            needed_atoms = max(needed_atoms, sqs_needed)
         target_cluster_size = max(needed_atoms, min_atoms) 
         target_cluster_size = min(target_cluster_size, self.MAX_ATOMS)
         

@@ -279,3 +279,54 @@ def test_cli_allow_disordered_smoke(tmp_path):
     assert metadata["candidates"]
     assert "disordered_occupancy_output" in metadata["candidates"][0]["warnings"]
     assert metadata["candidates"][0]["structural_facts"]["is_ordered"] is False
+
+
+@requires_sqs
+def test_sqs_autoscales_small_primitive_base():
+    """SQS on a small primitive base must scale up automatically.
+
+    The 14-site primitive Cs3Sb2I9 cell leaves a single Bi atom on the Sb
+    sublattice -- no pair correlations to optimize -- and is small enough to
+    make sqsgenerator return empty packs. SQS mode must therefore raise the
+    supercell floor instead of silently falling back to FPS.
+    """
+    seed()
+    base = Structure.from_file(os.path.join(FIXTURES, "Cs3Sb2I9.cif"))
+    candidates = ProtoCSP({}, check_symmetry=False).generate(
+        "Cs3SbBiI9",
+        manual_base_struct=base,
+        manual_base_id="cs3sb2i9",
+        top_k=1,
+        min_atoms=8,
+        sqs=True,
+        sqs_iterations=2000,
+        sqs_seed=5,
+    )
+    assert candidates
+    candidate = candidates[0]
+    assert "SQS Generation" in candidate["method"], f"expected real SQS, got: {candidate['method']}"
+    structure = candidate["structure"]
+    assert structure.num_sites >= 24
+    # rarest species must have at least two atoms for non-trivial correlations
+    amounts = structure.composition.get_el_amt_dict()
+    assert amounts["Bi"] >= 2
+    assert amounts["Sb"] >= 2
+    assert candidate["fidelity"]["composition_exact"] is True
+
+
+@requires_sqs
+def test_sqs_autoscale_respects_larger_user_min_atoms():
+    """The SQS floor must never shrink a larger user-requested cell."""
+    seed()
+    base = Structure.from_file(os.path.join(FIXTURES, "Cs3Sb2I9.cif"))
+    small = ProtoCSP({}, check_symmetry=False).generate(
+        "Cs3SbBiI9", manual_base_struct=base, manual_base_id="x",
+        top_k=1, min_atoms=8, sqs=True, sqs_iterations=1500, sqs_seed=5,
+    )
+    seed()
+    large = ProtoCSP({}, check_symmetry=False).generate(
+        "Cs3SbBiI9", manual_base_struct=base, manual_base_id="x",
+        top_k=1, min_atoms=40, sqs=True, sqs_iterations=1500, sqs_seed=5,
+    )
+    assert small and large
+    assert large[0]["structure"].num_sites >= small[0]["structure"].num_sites
