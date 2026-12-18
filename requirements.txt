@@ -13,8 +13,10 @@ ase>=3.22.0
 #
 # sqsgenerator      — required ONLY for the SQS generation path
 #                     (parse_config/optimize/to_pymatgen, function-level
-#                     import in core.py). Both 0.4.x and 0.5.x are supported
-#                     (config keys are translated automatically).
+#                     import in core.py). The 0.5-style API is used, including
+#                     list-of-dicts compositions for multi-sublattice pinning.
+#                     This was tested with the conda-forge 0.4.9 build, which is
+#                     a 0.5-style pre-release API and works on older glibc.
 #                     Install per platform:
 #                       glibc >= 2.34:  pip install sqsgenerator
 #                       older glibc:    conda install -c conda-forge sqsgenerator

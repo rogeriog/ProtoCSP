@@ -248,6 +248,8 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 | `--max-composition-mismatch` | Optional maximum allowed target/generated atomic-fraction L1 mismatch; unset by default so approximate candidates are still returned with fidelity warnings |
 | `--randomize-scaling` | Randomize supercell dimensions for diversity |
 | `--symmetrize` | Use rigorous enumeration for high-symmetry ordered structures |
+| `--sqs` | Use sqsgenerator special-quasirandom ordering for substitutional solid solutions. It also applies to grouping-based ordering for composition-only fractional targets when enumlib cannot integralize the occupancies |
+| `--allow-disordered` | Permit fractional-occupancy output from the doping path instead of ordering substitutions. Such structures are useful for analysis or ordering workflows, but are not valid relaxation/DFT inputs |
 | `--site-map` | JSON assignment of target elements to host sublattices, e.g. `'{"Ni": "Fe"}'`; values may be weighted objects such as `'{"Te": {"Sb": 3, "I": 2}}'` to split one element over sublattices |
 | `--base-cif` | Use a manual CIF file as structural base |
 | `--save-cif` | Save generated structures as CIF files |
