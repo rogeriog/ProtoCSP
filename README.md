@@ -108,6 +108,25 @@ ProtoCSP is configured to use the parquet files by default:
 
 * The `--index` parameter in `main.py` defaults to `lemat_parquet_files/unique_pbe/`
 * No additional configuration is needed if you use the default download location
+
+### Automatic partitioning (first use)
+
+The raw shards order rows arbitrarily, so every formula lookup would
+decompress large parts of the dataset. The first time ProtoCSP is pointed at
+a shard directory it therefore rewrites the data automatically into a single
+parquet file sorted by anonymous formula and energy per atom (in a sibling
+`*_by_anon/sorted_by_anon/data.parquet`). Each formula class then occupies a
+contiguous byte range, so parquet row-group statistics let queries skip
+straight to it — typical lookups are sub-second even for classes with ~1M
+rows (measured: ~1.4s worst case vs ~40s on raw shards).
+
+* Fully automatic and parallel (uses available cores, memory-bounded at
+  ~10GB peak); a one-time cost of ~1-2 minutes for the full ~5M-structure
+  database
+* After the build is validated, the original shards are deleted — the sorted
+  file contains identical data, keeping both would double disk usage
+* Re-running the download script later (new shards) triggers an automatic rebuild
+* Set `PROTOCSP_KEEP_SOURCE=1` to keep the raw shards after the build
 * To use a custom path, specify it with the `--index` flag:
 ```bash
 python main.py SrTiO3 --index /path/to/your/parquet/files
@@ -122,7 +141,7 @@ cd ..
 python main.py SrTiO3 --top-k 1 --verbose
 ```
 
-If successful, you should see output indicating that ProtoCSP is using parquet lazy-scan mode and retrieving structures from the database.
+If successful, you should see output indicating that ProtoCSP built the sorted-parquet layout and retrieving structures from the database.
 
 -----
 

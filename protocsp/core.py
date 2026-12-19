@@ -30,6 +30,11 @@ except ImportError:
     print("Error: 'pymatgen' library not found. Please run 'pip install pymatgen'")
     sys.exit(1)
 
+try:
+    from .partition import ensure_partitioned, data_file_for
+except ImportError:
+    from partition import ensure_partitioned, data_file_for
+
 # Increase CSV field size limit
 
 
@@ -95,13 +100,25 @@ class ProtoCSP:
         
         self.is_parquet_mode = False
         self.parquet_lf = None
+        self.partition_dir = None
         
         if isinstance(library_source, str):
-            if os.path.isdir(library_source) or library_source.endswith('.parquet') or '*' in library_source:
+            if os.path.isdir(library_source):
+                # Directories are auto-partitioned by anonymous formula on first
+                # use (one-time parallel build); queries become single-file lookups.
+                self.partition_dir = ensure_partitioned(library_source, verbose=True)
+                if self.partition_dir is not None:
+                    self.is_parquet_mode = True
+                    self.partition_lf = pl.scan_parquet(data_file_for(self.partition_dir))
+                    self._entries_lf = self.partition_lf
+                    print(f"[INFO] ProtoCSP initialized in sorted-parquet mode: {data_file_for(self.partition_dir)}")
+                else:
+                    print(f"Warning: {library_source} contains no parquet shards.")
+            elif library_source.endswith('.parquet') or '*' in library_source:
                 self.is_parquet_mode = True
-                pattern = os.path.join(library_source, "*.parquet") if os.path.isdir(library_source) else library_source
-                self.parquet_lf = pl.scan_parquet(pattern)
-                print(f"[INFO] ProtoCSP initialized in Parquet Lazy-Scan mode: {pattern}")
+                self.parquet_lf = pl.scan_parquet(library_source)
+                self._entries_lf = self.parquet_lf
+                print(f"[INFO] ProtoCSP initialized in Parquet Lazy-Scan mode: {library_source}")
             else:
                 print(f"Warning: {library_source} is not a valid directory or parquet pattern.")
 
@@ -117,10 +134,22 @@ class ProtoCSP:
             try:
                 # Convert pymatgen anon format (ascending) to LeMat format (descending)
                 lemat_anon = _pymatgen_to_lemat_anon(anon_formula)
-                # Lazy filter and pull into memory
-                df = self.parquet_lf.filter(
-                    pl.col("chemical_formula_anonymous") == lemat_anon
-                ).collect()
+                light_cols = ["__rowid", "immutable_id", "chemical_formula_reduced",
+                              "energy", "nsites"]
+                if getattr(self, 'partition_dir', None) is not None:
+                    # Sorted file: statistics prune to the class's row groups,
+                    # and only light columns are decoded here. Heavy structural
+                    # columns are fetched per entry by row position in
+                    # _hydrate_entry, so a 1M-row class costs a light scan.
+                    df = self.partition_lf.filter(
+                        pl.col("chemical_formula_anonymous") == lemat_anon
+                    ).select(light_cols).collect()
+                else:
+                    # Raw shards fallback: full-scan filter (slow, unchanged);
+                    # __rowid is file position so hydration can slice by it.
+                    df = self.parquet_lf.with_row_index("__rowid").filter(
+                        pl.col("chemical_formula_anonymous") == lemat_anon
+                    ).select(light_cols).collect()
                 
                 entries = []
                 for row in df.iter_rows(named=True):
@@ -137,9 +166,7 @@ class ProtoCSP:
                         'id': row.get("immutable_id"),
                         'reduced_formula': row.get("chemical_formula_reduced"),
                         'energy_per_atom': e_per_atom,
-                        '_parquet_lattice': row.get("lattice_vectors"),
-                        '_parquet_species': row.get("species_at_sites"),
-                        '_parquet_coords': row.get("cartesian_site_positions"),
+                        '_rowid': row.get("__rowid"),
                     }
                     entries.append(entry)
                 return entries
@@ -169,12 +196,17 @@ class ProtoCSP:
             except Exception:
                 return None
 
-        if '_parquet_lattice' in entry:
+        if '_rowid' in entry and getattr(self, '_entries_lf', None) is not None:
             try:
+                rowid = hydrated.pop('_rowid')
+                row = self._entries_lf.slice(int(rowid), 1).select(
+                    ["lattice_vectors", "species_at_sites",
+                     "cartesian_site_positions"]
+                ).collect().to_dicts()[0]
                 hydrated['structure'] = Structure(
-                    lattice=hydrated.pop('_parquet_lattice'),
-                    species=hydrated.pop('_parquet_species'),
-                    coords=hydrated.pop('_parquet_coords'),
+                    lattice=row['lattice_vectors'],
+                    species=row['species_at_sites'],
+                    coords=row['cartesian_site_positions'],
                     coords_are_cartesian=True,
                 )
                 return hydrated
