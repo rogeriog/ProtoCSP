@@ -1,7 +1,7 @@
 # ProtoCSP
 
 <p align="center">
-  <img src="imgs/ProtoCSP_logo.png" alt="ProtoCSP Logo" width="200"/>
+  <img src="https://raw.githubusercontent.com/rogeriog/ProtoCSP/master/imgs/ProtoCSP_logo.png" alt="ProtoCSP Logo" width="200"/>
 </p>
 
 **An automated toolkit for the accelerated discovery of solid solutions, high-entropy alloys, and complex crystals through prototype transmutation, combinatorial superstructure generation, and machine learning interatomic potential (MLIP) validation.**
