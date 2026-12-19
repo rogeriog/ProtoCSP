@@ -60,6 +60,15 @@ cd ProtoCSP
 pip install -r requirements.txt
 ```
 
+Or install ProtoCSP itself as a package (provides the `protocsp` command):
+
+```bash
+pip install protocsp            # core
+pip install "protocsp[sqs]"     # + SQS generation support
+pip install "protocsp[mace]"    # + MACE MLIP engine
+pip install -e .                # editable install from this repo
+```
+
 `sqsgenerator` is optional and is needed only for `--sqs`. Pip wheels require glibc >= 2.34. On older-glibc clusters, install the conda-forge build instead (`conda install -c conda-forge sqsgenerator`); the tested 0.4.9 conda-forge package exposes the 0.5-style API used by ProtoCSP.
 
 ### Optional MLIP Dependencies

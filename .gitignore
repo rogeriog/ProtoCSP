@@ -28,3 +28,8 @@ mlip_energies.json
 ## Note: *.cif is intentionally NOT ignored. Fixture and reference CIFs are
 ## legitimate tracked citizens; generated CIFs are excluded by the output
 ## directory rules above.
+
+# Python packaging artifacts
+dist/
+build/
+*.egg-info/
