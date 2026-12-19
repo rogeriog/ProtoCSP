@@ -1,18 +1,7 @@
-from huggingface_hub import snapshot_download
+"""Compatibility shim: the downloader now ships with the package.
+Prefer `protocsp-download` (or `python -m protocsp.download`)."""
 
-# Define where you want the files saved on your computer
-save_directory = "./lemat_parquet_files"
+from protocsp.download import main
 
-print("Starting download...")
-
-# Download only the parquet files
-snapshot_download(
-    repo_id="LeMaterial/LeMat-BulkUnique",
-    repo_type="dataset",
-    local_dir=save_directory,
-    # This filter ensures you only download the parquet files for the 'unique_pbe' subset
-    # If the files are in the root directory, use "*.parquet" instead
-    allow_patterns="*unique_pbe/*.parquet" 
-)
-
-print(f"Download complete! Files are saved in: {save_directory}")
+if __name__ == "__main__":
+    main()

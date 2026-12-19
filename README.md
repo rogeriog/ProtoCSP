@@ -99,23 +99,27 @@ ProtoCSP requires the LeMat-Bulk dataset for prototype retrieval and structure g
 
 ### Download Instructions
 
-1. Navigate to the `lemat_database_scripts/` directory:
+If you installed ProtoCSP from PyPI (or `pip install -e .`), use the bundled
+command from wherever you want the data:
+
 ```bash
-cd lemat_database_scripts/
+protocsp-download                        # -> ./lemat_parquet_files/unique_pbe/
+protocsp-download --output-dir /path     # custom location
 ```
 
-2. Run the download script:
+Alternatively, run the repo script directly:
+
 ```bash
-python lemat_parquet_download.py
+python lemat_database_scripts/lemat_parquet_download.py
 ```
 
-This will download the LeMat-BulkUnique dataset (unique_pbe configuration) and save the parquet files to `./lemat_parquet_files/unique_pbe/`.
+Either downloads the LeMat-BulkUnique dataset (unique_pbe configuration) and saves the parquet files to `lemat_parquet_files/unique_pbe/`.
 
 ### Configuration
 
 ProtoCSP is configured to use the parquet files by default:
 
-* The `--index` parameter in `main.py` defaults to `lemat_parquet_files/unique_pbe/`
+* The `--index` parameter (of `protocsp` / `main.py`) defaults to `lemat_parquet_files/unique_pbe/`
 * No additional configuration is needed if you use the default download location
 
 ### Automatic partitioning (first use)

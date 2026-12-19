@@ -113,14 +113,16 @@ class ProtoCSP:
                     self._entries_lf = self.partition_lf
                     print(f"[INFO] ProtoCSP initialized in sorted-parquet mode: {data_file_for(self.partition_dir)}")
                 else:
-                    print(f"Warning: {library_source} contains no parquet shards.")
+                    print(f"Warning: {library_source} contains no parquet shards. "
+                          f"If you have not downloaded the database yet, run `protocsp-download`.")
             elif library_source.endswith('.parquet') or '*' in library_source:
                 self.is_parquet_mode = True
                 self.parquet_lf = pl.scan_parquet(library_source)
                 self._entries_lf = self.parquet_lf
                 print(f"[INFO] ProtoCSP initialized in Parquet Lazy-Scan mode: {library_source}")
             else:
-                print(f"Warning: {library_source} is not a valid directory or parquet pattern.")
+                print(f"Warning: {library_source} is not a valid directory or parquet pattern. "
+                      f"If you have not downloaded the database yet, run `protocsp-download`.")
 
     def _debug(self, *args):
         if self.verbose:

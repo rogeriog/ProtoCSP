@@ -27,6 +27,7 @@ dependencies = [
     "numpy>=1.21.0",
     "polars>=1.36.1",
     "ase>=3.22.0",
+    "huggingface_hub>=0.20.0",
 ]
 
 [project.optional-dependencies]
@@ -39,6 +40,7 @@ test = ["pytest", "sqsgenerator>=0.4.9"]
 
 [project.scripts]
 protocsp = "protocsp.main:main"
+protocsp-download = "protocsp.download:main"
 
 [project.urls]
 Homepage = "https://github.com/rogeriog/ProtoCSP"
