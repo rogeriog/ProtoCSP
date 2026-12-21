@@ -140,6 +140,7 @@ rows (measured: ~1.4s worst case vs ~40s on raw shards).
   file contains identical data, keeping both would double disk usage
 * Re-running the download script later (new shards) triggers an automatic rebuild
 * Set `PROTOCSP_KEEP_SOURCE=1` to keep the raw shards after the build
+  (before 1.4.0 this made every start-up rebuild the database; fixed)
 * To use a custom path, specify it with the `--index` flag:
 ```bash
 python main.py SrTiO3 --index /path/to/your/parquet/files
@@ -286,6 +287,7 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 | `--site-map` | JSON assignment of target elements to host sublattices, e.g. `'{"Ni": "Fe"}'`; values may be weighted objects such as `'{"Te": {"Sb": 3, "I": 2}}'` to split one element over sublattices |
 | `--base-cif` | Use a manual CIF file as structural base |
 | `--save-cif` | Save generated structures as CIF files |
+| `--lemat-curation {auto,on,off}` | LeMat-specific ranking of database entries (default `auto`: on when `--index` has the LeMat-Bulk schema, off for other libraries). See [LeMat curation](#lemat-curation) |
 | `--skip-symmetry-analysis` | Skip final spglib symmetry analysis for faster high-throughput generation; space-group and centrosymmetry metadata will then be unavailable |
 | `--verbose` | Print detailed progress information |
 
@@ -317,6 +319,36 @@ To explore new chemical spaces without known starting structures, ProtoCSP queri
 2.  **Chemical Substitution:** Uses fast heuristic element mapping (largely Pauling electronegativity and prototype-family similarity) to construct candidate substitutions. This is a speed-oriented hypothesis-generation step, not proof of oxidation-state or crystallographic-site correctness.
 3.  **Scaling & Validation:** Scales substituted lattice vectors isotropically using atomic-radius heuristics and applies density/overlap sanity checks. Exact unmodified database matches are not rescaled.
 
+### LeMat curation
+
+LeMat-Bulk merges Materials Project, OQMD and Alexandria. Ranking its entries by
+raw DFT energy per atom, as ProtoCSP did up to 1.3.x for exact matches and for
+the choice of doping/transmutation parents, selects artefacts:
+
+* **Per-source energy offsets.** Even entries labelled PBE and
+  `cross_compatibility=True` carry source-dependent offsets (the lowest Zr entry
+  is -6.73 eV/atom in MP vs. -8.50 in Alexandria), so ZrNiSn and TiNiSn were
+  assigned non-Heusler polymorphs 0.6-0.7 eV/atom "below" the half-Heusler.
+* **Cells with vacuum.** For formulas such as Bi2Te3, PbTe, Sb2Te3 and Cu2Se most
+  entries are cells at 2-4x the bulk volume per atom; some had the lowest energy
+  (Bi2Te3 was returned at 3.7 g/cm³ instead of ~7.7).
+* **Broken entries.** Sb2Te3 `mp-1079094` sits ~1 eV/atom below every other source.
+
+With curation on (default for LeMat), entries of each reduced formula are:
+
+1. filtered: volume per atom above 1.5x the formula's densest entry is dropped;
+2. scored by formation energy against the **same source's** elemental
+   references, which cancels the per-source offsets;
+3. checked across sources: an entry more than 0.5 eV/atom below the best
+   formation energy of every other source is dropped;
+4. ranked by that formation energy (exact matches and parent selection alike).
+
+On 20 textbook thermoelectrics this removes all vacuum and broken picks and
+fixes e.g. ZrNiSn, while keeping correct distorted ground states (SnSe Pnma,
+CaMnO3 Pnma). It cannot recover structures absent from LeMat-Bulk "unique"
+(e.g. R-3m Sb2Te3, antifluorite Mg2Si), so the polymorph caveat below still
+applies. Use `--lemat-curation off` to reproduce 1.3.x rankings.
+
 -----
 
 ## Output
@@ -342,7 +374,7 @@ For each candidate, ProtoCSP reports:
 
 ### Interpreting fidelity metadata
 
-ProtoCSP distinguishes composition fidelity from experimental phase certainty. A `Database Exact Match` preserves the database geometry and means that the chemical composition exists in the prototype database; it does **not** prove that the selected polymorph is the experimentally measured phase. When several exact database candidates exist, the output records `exact_candidate_count`, `exact_candidate_rank`, and the current energy-based selection rule. For solid solutions, prototype-transferred or ordered approximants should be interpreted as hypotheses: inspect `composition_l1_mismatch`, `method_family`, supercell size, and warnings before using them for structure-sensitive property prediction. For piezoelectric or other symmetry-constrained applications, use `structural_facts.is_centrosymmetric` as a cheap consistency check; filtering remains application-specific and is not imposed by default.
+ProtoCSP distinguishes composition fidelity from experimental phase certainty. A `Database Exact Match` preserves the database geometry and means that the chemical composition exists in the prototype database; it does **not** prove that the selected polymorph is the experimentally measured phase. When several exact database candidates exist, the output records `exact_candidate_count`, `exact_candidate_rank`, and the selection rule (`exact_candidate_selection`: `lemat_formation_energy_per_atom_first` with LeMat curation, `lowest_energy_per_atom_first` otherwise; the formation energy used is stored as `lemat_formation_energy_per_atom_eV`). For solid solutions, prototype-transferred or ordered approximants should be interpreted as hypotheses: inspect `composition_l1_mismatch`, `method_family`, supercell size, and warnings before using them for structure-sensitive property prediction. For piezoelectric or other symmetry-constrained applications, use `structural_facts.is_centrosymmetric` as a cheap consistency check; filtering remains application-specific and is not imposed by default.
 
 -----
 

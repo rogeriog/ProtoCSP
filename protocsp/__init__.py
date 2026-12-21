@@ -4,7 +4,7 @@ ProtoCSP - Prototype-based Crystal Structure Prediction
 Fast tensor pipeline and combinatorial structure generation.
 """
 
-__version__ = "1.3.0.post1"
+__version__ = "1.4.0"
 
 from .core import ProtoCSP
 from .tensor_generator import TensorGenerator, run_fast_pipeline

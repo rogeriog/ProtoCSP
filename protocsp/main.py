@@ -119,6 +119,12 @@ def write_generation_metadata(candidates: List[dict], args, generation_time: flo
             "structural_facts": entry.get('structural_facts', {}),
             "warnings": entry.get('warnings', []),
             "database_energy_per_atom_eV": entry.get('database_energy_per_atom'),
+            # LeMat curation provenance (None when curation is off or for generated
+            # structures): formation energy against the entry's own source's elemental
+            # references (the quantity exact matches are ranked by), and how many
+            # vacuum/low-density cells were removed for the formula.
+            "lemat_formation_energy_per_atom_eV": entry.get('lemat_formation_energy_per_atom'),
+            "lemat_volume_outliers_removed": entry.get('lemat_volume_outliers_removed'),
             "formation_energy_per_atom_eV": entry.get('formation_energy_per_atom') if args.mlip else None,
             "total_energy_per_atom_eV": entry.get('energy_per_atom') if args.mlip else None,
             "total_energy_eV": entry.get('total_energy') if args.mlip else None
@@ -145,6 +151,7 @@ def write_generation_metadata(candidates: List[dict], args, generation_time: flo
             "base_cif": args.base_cif,
             "site_map": getattr(args, 'site_map_parsed', getattr(args, 'site_map', None)),
             "check_symmetry": not getattr(args, 'skip_symmetry_analysis', False),
+            "lemat_curation": getattr(args, 'lemat_curation_effective', None),
             "mlip": bool(args.mlip),
             "mlip_relaxation": bool(args.mlip and not args.no_relax),
             "engine": args.engine if args.mlip else None,
@@ -493,6 +500,10 @@ def main():
                         help='JSON dopant-to-host assignment, e.g. \'{"Ni": "Fe"}\' or \'{"Te": {"Sb": 3, "I": 2}}\'')
 
     parser.add_argument('--save-cif', action='store_true')
+    parser.add_argument('--lemat-curation', choices=['auto', 'on', 'off'], default='auto',
+                        help='LeMat-specific candidate curation: drop volume outliers, compare energies only '
+                             'within one source database, prefer higher symmetry among near-degenerate '
+                             'entries. auto (default) = on when --index has the LeMat-Bulk schema.')
     parser.add_argument('--skip-symmetry-analysis', action='store_true', help='Skip spglib symmetry analysis for faster high-throughput generation')
     parser.add_argument('--verbose', action='store_true')
     parser.add_argument('--index', default='lemat_parquet_files/unique_pbe/', help='Path to LeMat parquet folder, parquet file, or glob pattern')
@@ -537,7 +548,9 @@ def main():
         verbose=args.verbose,
         check_symmetry=not args.skip_symmetry_analysis,
         max_composition_mismatch=args.max_composition_mismatch,
+        lemat_curation={'auto': None, 'on': True, 'off': False}[args.lemat_curation],
     )
+    args.lemat_curation_effective = bool(generator.lemat_curation)
     generator.MAX_ATOMS = args.max_atoms
 
     manual_base_struct = None

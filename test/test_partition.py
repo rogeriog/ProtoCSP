@@ -94,6 +94,21 @@ def test_ensure_partitioned_is_idempotent_and_detects_staleness(tmp_path):
     assert "fe_new" in df["immutable_id"].to_list()
 
 
+def test_keep_source_does_not_rebuild_on_every_start(tmp_path, monkeypatch):
+    """Regression: the JSON marker stores fingerprints as lists, shard_fingerprint()
+    returns tuples; comparing them unnormalised made every start-up with
+    PROTOCSP_KEEP_SOURCE=1 rebuild the database (~2 min per CLI call on LeMat)."""
+    monkeypatch.setenv("PROTOCSP_KEEP_SOURCE", "1")
+    source = str(tmp_path / "unique_pbe")
+    shards = write_shards(source)
+    part = ensure_partitioned(source, verbose=False)
+    assert all(os.path.exists(p) for p in shards)
+    assert partition_is_current(part, sorted(shards))
+    marker_mtime = os.path.getmtime(os.path.join(part, PARTITION_MARKER))
+    ensure_partitioned(source, verbose=False)
+    assert os.path.getmtime(os.path.join(part, PARTITION_MARKER)) == marker_mtime
+
+
 def test_incomplete_partition_without_marker_is_rebuilt(tmp_path):
     source = str(tmp_path / "unique_pbe")
     write_shards(source)

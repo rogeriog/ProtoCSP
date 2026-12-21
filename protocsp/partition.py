@@ -61,11 +61,21 @@ def shard_fingerprint(shard_paths):
 
 
 def partition_is_current(partition_dir, shard_paths):
+    """True when the sorted file was built from exactly these shards (name, size).
+
+    The marker is JSON, so the stored fingerprint comes back as a list of lists
+    while shard_fingerprint() returns a list of tuples. Both are normalised to
+    tuples before comparing: without that, ``[["a", 1]] == [("a", 1)]`` is False,
+    and with PROTOCSP_KEEP_SOURCE=1 (shards kept on disk) every start-up treated
+    the shards as changed and rebuilt the full database (~2 min per CLI call,
+    then deleted the shards when the variable was unset).
+    """
     meta = read_marker(partition_dir)
     if meta is None or not os.path.isfile(data_file_for(partition_dir)):
         return False
+    stored = [tuple(x) for x in (meta.get("sources") or [])]
     return (meta.get("format") == FORMAT_VERSION
-            and meta.get("sources") == shard_fingerprint(shard_paths))
+            and stored == shard_fingerprint(shard_paths))
 
 
 def _start_monitor(tag, interval=10):

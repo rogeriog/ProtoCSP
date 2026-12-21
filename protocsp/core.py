@@ -57,6 +57,63 @@ ENUMLIB_GROUPING_MAX_RAW_CONFIGS = 20_000
 # small cells that sqsgenerator handles fine stay small and cheap.
 SQS_MINORITY_ATOM_TARGET = 2
 
+# ---------------------------------------------------------------------------
+# LeMat curation (``lemat_curation``; on by default when the index has the
+# LeMat-Bulk schema, off for user libraries).
+#
+# Why it exists. Without curation, every database entry of the same reduced
+# formula is ordered by its raw DFT ``energy / nsites``: the exact-match strategy
+# returns the lowest first, and _rank_prototypes_by_similarity uses it as the
+# tie-breaker that picks the parent structure for doped/substituted targets.
+# LeMat-Bulk merges Materials Project, OQMD and Alexandria, and its
+# "unique" subsets keep one representative per structure across those sources.
+# Even entries labelled ``functional == "pbe"`` and ``cross_compatibility == True``
+# are not energy-comparable across sources. A smoke test on 20 textbook
+# thermoelectrics (LeMat unique_pbe, Dec 2026) found:
+#   * Raw energies carry per-source offsets from different pseudopotentials: the
+#     lowest elemental Zr entry is -6.73 eV/atom in MP but -8.50/-8.55 in
+#     Alexandria/OQMD. ZrNiSn and TiNiSn therefore picked Alexandria Pnma/P6_3mc
+#     entries 0.6-0.7 eV/atom "below" the half-Heusler ground state.
+#   * Cells with vacuum are common and often the MAJORITY of a formula's entries
+#     (43 of 69 Bi2Te3 entries are Alexandria 'agm2000...' cells at ~124 A^3/atom
+#     vs. ~35 for the bulk; similar for PbTe, Sb2Te3, Cu2Se), all with
+#     dimension_types [1, 1, 1]. Some carried the lowest energy of their formula
+#     (Bi2Te3 -> mp-1182783, 71.7 A^3/atom, 3.7 g/cm^3 against ~7.7).
+#   * Isolated broken entries: Sb2Te3 mp-1079094 has a formation energy of
+#     -1.17 eV/atom against -0.19 for the best entry of any other source.
+# Curation applies, per reduced formula: (1) a volume-per-atom filter against
+# vacuum cells, (2) formation energies referenced to each source's own
+# elemental entries, which cancels the per-source offsets, and (3) removal of
+# entries whose formation energy is implausibly far below every other source.
+# Entries are then ranked by that formation energy. Each step is documented
+# where it is implemented. A symmetry-preference tie-break was tried and
+# rejected: it turned the correct distorted ground states of SnSe (Pnma) and
+# CaMnO3 (Pnma) into rocksalt/cubic and picked CsCl-type SnTe.
+# User-supplied libraries are typically single-source and self-consistent, so
+# the flag defaults to off there.
+# ---------------------------------------------------------------------------
+# Entries whose volume per atom exceeds this factor times the SMALLEST volume per
+# atom of their reduced formula are dropped. The reference is the densest entry,
+# not the median, because vacuum cells often outnumber bulk entries and would drag
+# a median up to their own volume. Vacuum only ever inflates the cell, so the
+# densest entry is a bulk structure; genuine polymorphs of one composition rarely
+# differ by more than ~20-30% in volume per atom (open frameworks such as
+# clathrates stay inside 1.5x of dense phases), whereas the artefacts sit at 2-4x.
+LEMAT_VOLUME_RATIO_MAX = 1.5
+# With a single entry there is nothing to compare against: the filter is skipped.
+LEMAT_VOLUME_MIN_GROUP = 2
+# An entry whose source-referenced formation energy is more than this (eV/atom)
+# below the best formation energy that ANY OTHER source reports for the same
+# formula is dropped. After referencing, sources agree on low-energy polymorphs to
+# within a few tens of meV/atom (ZrNiSn half-Heusler: MP -0.553 vs OQMD -0.550),
+# and because "unique" subsets deduplicate structures, a legitimate gap between
+# one source's ground state and the best leftover polymorph of another source is
+# typically ~0.1-0.2 eV/atom (CoSb3: 0.19). A 0.5 eV/atom margin keeps those and
+# removes entries like Sb2Te3 mp-1079094 (0.98 eV/atom below the next source).
+LEMAT_CROSS_SOURCE_HF_MAX_GAP = 0.5
+# Column names that only the LeMat-Bulk schema carries; their presence switches
+# lemat_curation on when the flag is left at its default (None = auto).
+LEMAT_SCHEMA_MARKERS = ("immutable_id", "cross_compatibility", "lattice_vectors")
 
 def _pymatgen_to_lemat_anon(anon: str) -> str:
     """Convert pymatgen anonymized formula to LeMat parquet format.
@@ -91,16 +148,28 @@ class ProtoCSP:
     """
 
     def __init__(self, library_source: Union[Dict[str, List[Dict]], str], verbose: bool = False,
-                 check_symmetry: bool = True, max_composition_mismatch: Optional[float] = None):
+                 check_symmetry: bool = True, max_composition_mismatch: Optional[float] = None,
+                 lemat_curation: Optional[bool] = None):
+        """
+        Args:
+            lemat_curation: How entries of one reduced formula are ordered and filtered.
+                None (default) = auto: enabled when the parquet index has the LeMat-Bulk
+                schema (LEMAT_SCHEMA_MARKERS), disabled otherwise (in-memory libraries,
+                custom parquet files). True/False force it. See the LeMat curation block
+                at the top of this module for why the raw-energy order is unreliable on
+                LeMat and what curation changes.
+        """
         self.library_source = library_source
         self.verbose = verbose
         self.check_symmetry = check_symmetry
         self.max_composition_mismatch = max_composition_mismatch
         self.MAX_ATOMS = 1200
-        
+
         self.is_parquet_mode = False
         self.parquet_lf = None
         self.partition_dir = None
+        self._lemat_mu: Optional[Dict[Tuple[str, str], float]] = None
+        self._fraction_cache: Dict[str, Optional[Dict[str, float]]] = {}
         
         if isinstance(library_source, str):
             if os.path.isdir(library_source):
@@ -124,6 +193,181 @@ class ProtoCSP:
                 print(f"Warning: {library_source} is not a valid directory or parquet pattern. "
                       f"If you have not downloaded the database yet, run `protocsp-download`.")
 
+        if lemat_curation is None:
+            self.lemat_curation = self._index_has_lemat_schema()
+        else:
+            self.lemat_curation = bool(lemat_curation)
+        if self.lemat_curation:
+            print("[INFO] LeMat curation active: vacuum-cell filter, formation energies vs. per-source "
+                  "elemental references, cross-source outlier check (disable with lemat_curation=False "
+                  "or --lemat-curation off).")
+
+    def _index_has_lemat_schema(self) -> bool:
+        """Auto-detection for lemat_curation=None.
+
+        Why: curation corrects defects of the merged LeMat-Bulk database (see module
+        block). A single-source or hand-built library does not have them, and
+        re-ordering its entries would silently change results users already rely on,
+        so curation is only switched on automatically when the parquet index carries
+        columns that only the LeMat schema has.
+        """
+        lf = getattr(self, '_entries_lf', None)
+        if not getattr(self, 'is_parquet_mode', False) or lf is None:
+            return False
+        try:
+            names = set(lf.collect_schema().names())
+        except Exception:
+            return False
+        return all(col in names for col in LEMAT_SCHEMA_MARKERS)
+
+    @staticmethod
+    def _entry_source(entry_id: Optional[str]) -> str:
+        """Source database of a LeMat entry from its id prefix ('mp-…', 'oqmd-…', 'agm…').
+
+        Why: elemental references and the cross-source check must be taken per source,
+        and LeMat records the origin only in the id.
+        """
+        m = re.match(r'[A-Za-z]+', str(entry_id or ''))
+        return m.group(0).lower() if m else 'unknown'
+
+    def _lemat_elemental_references(self) -> Dict[Tuple[str, str], float]:
+        """Lowest energy per atom of each element in each source: {(element, source): eV/atom}.
+
+        Why: formation energies need chemical potentials, and the large cross-source
+        energy offsets in LeMat come from per-source pseudopotential/settings choices
+        that shift an element's energy by the same amount in its compounds. Using each
+        source's OWN elemental minimum cancels that offset, so formation energies from
+        MP, OQMD and Alexandria become comparable. The minimum is used because vacuum
+        cells and metastable allotropes only raise an elemental entry's energy.
+        Computed once from the single-element class ("A") and cached.
+        """
+        if self._lemat_mu is not None:
+            return self._lemat_mu
+        mu: Dict[Tuple[str, str], float] = {}
+        rows = []
+        if getattr(self, 'is_parquet_mode', False) and getattr(self, '_entries_lf', None) is not None:
+            try:
+                df = self._entries_lf.filter(pl.col("chemical_formula_anonymous") == "A").select(
+                    ["immutable_id", "chemical_formula_reduced", "energy", "nsites"]).collect()
+                rows = [(r[0], r[1], r[2] / r[3] if r[2] is not None and r[3] else None)
+                        for r in df.iter_rows()]
+            except Exception as exc:
+                print(f"[WARNING] LeMat curation: elemental references unavailable ({exc})")
+        elif isinstance(self.library_source, dict):
+            rows = [(e.get('id'), e.get('reduced_formula'), e.get('energy_per_atom'))
+                    for e in self.library_source.get('A', [])]
+        for entry_id, element, e_at in rows:
+            if e_at is None or not element:
+                continue
+            k = (element, self._entry_source(entry_id))
+            mu[k] = min(mu.get(k, math.inf), e_at)
+        self._lemat_mu = mu
+        return mu
+
+    def _atomic_fractions(self, formula: str) -> Optional[Dict[str, float]]:
+        """Cached {element: atomic fraction} of a reduced formula (None if unparsable)."""
+        if formula in self._fraction_cache:
+            return self._fraction_cache[formula]
+        try:
+            frac = {el.symbol: amt for el, amt in Composition(formula).fractional_composition.items()}
+        except Exception:
+            frac = None
+        self._fraction_cache[formula] = frac
+        return frac
+
+    def _lemat_annotate_and_filter(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Per reduced formula: volume filter, source-referenced formation energy, cross-source check.
+
+        Step 1, volume filter. Why: LeMat contains many entries whose cell volume per atom
+        is 2-4x that of the dense polymorphs of the same formula (vacuum cells; e.g. 43 of
+        69 Bi2Te3 entries at ~124 A^3/atom against ~35). Some carry the lowest energy of
+        their formula and were returned as rank 1 or became doping parents. Entries with
+        volume per atom above LEMAT_VOLUME_RATIO_MAX x the formula's smallest volume per
+        atom are removed. The minimum (not the median) is the reference because the vacuum
+        cells are often the majority. The densest entry always survives.
+
+        Step 2, formation energy. Why: raw energies of different sources are offset by up
+        to ~1-2 eV/atom (see _lemat_elemental_references), so the raw-energy order between
+        sources is arbitrary. 'lemat_formation_energy_per_atom' = E/atom - sum_i x_i mu_i,
+        with mu_i the same source's elemental reference, is comparable across sources and,
+        unlike raw energy, also meaningful between different formulas (used by the
+        similarity-ranking tie-breaker). Entries whose source lacks an elemental reference
+        get None and rank after all others.
+
+        Step 3, cross-source check. Why: a few entries remain implausibly stable after
+        referencing (Sb2Te3 mp-1079094: -1.17 eV/atom vs. -0.19 for the best entry of any
+        other source), i.e. broken calculations that would otherwise always win. When at
+        least two sources report the formula, an entry more than
+        LEMAT_CROSS_SOURCE_HF_MAX_GAP below the best formation energy of every OTHER
+        source is dropped (never all entries).
+
+        Returns new dicts; library entries are never mutated.
+        """
+        mu = self._lemat_elemental_references()
+        groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for e in entries:
+            groups[e.get('reduced_formula')].append(dict(e))
+
+        kept: List[Dict[str, Any]] = []
+        n_vol = n_hf = 0
+        for formula, group in groups.items():
+            # Step 1: vacuum / low-density cells.
+            vols = [g.get('volume_per_atom') for g in group if g.get('volume_per_atom')]
+            if len(vols) >= LEMAT_VOLUME_MIN_GROUP:
+                vmin = float(min(vols))
+                inside = [g for g in group
+                          if not g.get('volume_per_atom') or g['volume_per_atom'] <= vmin * LEMAT_VOLUME_RATIO_MAX]
+                if len(inside) < len(group):
+                    n_vol += len(group) - len(inside)
+                    for g in inside:
+                        g['lemat_volume_outliers_removed'] = len(group) - len(inside)
+                    group = inside
+
+            # Step 2: formation energy against the entry's own source references.
+            frac = self._atomic_fractions(formula) if formula else None
+            for g in group:
+                src = self._entry_source(g.get('id'))
+                g['source'] = src
+                ep = g.get('energy_per_atom')
+                hf = None
+                if ep is not None and frac:
+                    refs = [mu.get((el, src)) for el in frac]
+                    if all(r is not None for r in refs):
+                        hf = ep - sum(x * r for x, r in zip(frac.values(), refs))
+                g['lemat_formation_energy_per_atom'] = hf
+
+            # Step 3: entries far below every other source.
+            best_by_src: Dict[str, float] = {}
+            for g in group:
+                hf = g['lemat_formation_energy_per_atom']
+                if hf is not None:
+                    best_by_src[g['source']] = min(best_by_src.get(g['source'], math.inf), hf)
+            if len(best_by_src) >= 2:
+                keep = []
+                for g in group:
+                    hf = g['lemat_formation_energy_per_atom']
+                    others = [v for s_, v in best_by_src.items() if s_ != g['source']]
+                    if hf is not None and others and hf < min(others) - LEMAT_CROSS_SOURCE_HF_MAX_GAP:
+                        self._debug(f"[DEBUG] LeMat curation: {formula}: dropping {g.get('id')} "
+                                    f"(Hf {hf:.3f} vs best other source {min(others):.3f} eV/atom)")
+                        continue
+                    keep.append(g)
+                if keep:
+                    n_hf += len(group) - len(keep)
+                    group = keep
+            kept.extend(group)
+        if n_vol or n_hf:
+            self._debug(f"[DEBUG] LeMat curation: removed {n_vol} volume outliers and {n_hf} "
+                        f"cross-source energy outliers from {len(entries)} entries")
+        return kept
+
+    @staticmethod
+    def _lemat_hf_key(entry: Dict[str, Any]) -> Tuple[float, float]:
+        """Sort key: source-referenced formation energy, entries without one last."""
+        hf = entry.get('lemat_formation_energy_per_atom')
+        ep = entry.get('energy_per_atom')
+        return (hf if hf is not None else math.inf, ep if ep is not None else math.inf)
+
     def _debug(self, *args):
         if self.verbose:
             print(*args)
@@ -138,6 +382,13 @@ class ProtoCSP:
                 lemat_anon = _pymatgen_to_lemat_anon(anon_formula)
                 light_cols = ["__rowid", "immutable_id", "chemical_formula_reduced",
                               "energy", "nsites"]
+                curate = getattr(self, 'lemat_curation', False)
+                if curate:
+                    # Volume per atom feeds the LeMat volume-outlier filter. Decoding the
+                    # 3x3 lattice as a fixed-size array keeps this cheap (~0.1 s for the
+                    # 380k-row ABC class) compared with hydrating structures.
+                    light_cols = light_cols + [
+                        pl.col("lattice_vectors").cast(pl.Array(pl.Float64, (3, 3))).alias("__lattice")]
                 if getattr(self, 'partition_dir', None) is not None:
                     # Sorted file: statistics prune to the class's row groups,
                     # and only light columns are decoded here. Heavy structural
@@ -153,8 +404,13 @@ class ProtoCSP:
                         pl.col("chemical_formula_anonymous") == lemat_anon
                     ).select(light_cols).collect()
                 
+                volumes = None
+                if curate and len(df):
+                    volumes = np.abs(np.linalg.det(df["__lattice"].to_numpy()))
+                    df = df.drop("__lattice")
+
                 entries = []
-                for row in df.iter_rows(named=True):
+                for i, row in enumerate(df.iter_rows(named=True)):
                     energy = row.get("energy")
                     nsites = row.get("nsites")
                     e_per_atom = energy / nsites if energy is not None and nsites else None
@@ -170,7 +426,11 @@ class ProtoCSP:
                         'energy_per_atom': e_per_atom,
                         '_rowid': row.get("__rowid"),
                     }
+                    if volumes is not None and nsites:
+                        entry['volume_per_atom'] = float(volumes[i]) / nsites
                     entries.append(entry)
+                if curate:
+                    entries = self._lemat_annotate_and_filter(entries)
                 return entries
             
             except Exception as e:
@@ -178,7 +438,19 @@ class ProtoCSP:
                 return []
 
         # --- 2. Memory Mode (in-memory dict library) ---
-        return self.library_source.get(anon_formula, [])
+        entries = self.library_source.get(anon_formula, [])
+        if getattr(self, 'lemat_curation', False) and entries:
+            # Only reached when a user forces lemat_curation=True on an in-memory
+            # library built from LeMat rows; annotate copies, never the library itself.
+            annotated = []
+            for e in entries:
+                c = dict(e)
+                s = c.get('structure')
+                if isinstance(s, Structure) and len(s):
+                    c['volume_per_atom'] = s.volume / len(s)
+                annotated.append(c)
+            entries = self._lemat_annotate_and_filter(annotated)
+        return entries
 
     def _hydrate_entry(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -375,12 +647,20 @@ class ProtoCSP:
             if exact_matches_entries:
                 self._debug(f"[DEBUG] Strategy 0: Found {len(exact_matches_entries)} exact matches.")
                 
-                # --- FIX: Explicitly sort by Energy (Lowest is best) ---
-                # Entries with no energy go to the bottom.
                 self._debug([[entry['id'], entry['energy_per_atom']] for entry in exact_matches_entries])
-                exact_matches_entries.sort(
-                    key=lambda x: x.get('energy_per_atom') if x.get('energy_per_atom') is not None else math.inf
-                )
+                if getattr(self, 'lemat_curation', False):
+                    # LeMat: raw energies are not comparable across sources (see module
+                    # block); vacuum cells and cross-source outliers were already removed in
+                    # _get_entries. Rank by source-referenced formation energy.
+                    exact_matches_entries.sort(key=self._lemat_hf_key)
+                    selection_label = 'lemat_formation_energy_per_atom_first'
+                else:
+                    # Self-consistent library: lowest energy per atom first; entries
+                    # with no energy go to the bottom.
+                    exact_matches_entries.sort(
+                        key=lambda x: x.get('energy_per_atom') if x.get('energy_per_atom') is not None else math.inf
+                    )
+                    selection_label = 'lowest_energy_per_atom_first'
 
                 limit_exact = top_k * 2
                 processing_subset = exact_matches_entries[:limit_exact]
@@ -393,7 +673,7 @@ class ProtoCSP:
                         hydrated['method'] = 'Database Exact Match'
                         hydrated['exact_candidate_count'] = exact_candidate_count
                         hydrated['exact_candidate_rank'] = rank
-                        hydrated['exact_candidate_selection'] = 'lowest_energy_per_atom_first'
+                        hydrated['exact_candidate_selection'] = selection_label
                         hydrated_candidates.append(hydrated)
                 
                 self._debug(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
@@ -2065,11 +2345,20 @@ class ProtoCSP:
                 if target_cations and target_cations.issubset(proto_cations):
                     score += 1000
 
+            if getattr(self, 'lemat_curation', False):
+                # LeMat: the tie-breaker uses the source-referenced formation energy
+                # instead of the raw energy. The raw value decided which polymorph of a
+                # formula became the doping/transmutation parent, and it is offset per
+                # source (see module block); formation energy is comparable across
+                # sources and, unlike raw total energy, between different formulas too.
+                hf = entry.get('lemat_formation_energy_per_atom')
+                energy = hf if hf is not None else float('inf')
+
             # --- CRITERIA 2: ENERGY TIE-BREAKER ---
-            # If energy is negative, subtracting it adds to the score. 
+            # If energy is negative, subtracting it adds to the score.
             # Multiplied by 5 to give it a slightly stronger pull among chemically identical prototypes.
             if energy != float('inf'):
-                score -= (energy * 5.0)  
+                score -= (energy * 5.0)
 
             scored_entries.append((score, entry))
 
