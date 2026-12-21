@@ -103,7 +103,8 @@ If you installed ProtoCSP from PyPI (or `pip install -e .`), use the bundled
 command from wherever you want the data:
 
 ```bash
-protocsp-download                        # -> ./lemat_parquet_files/unique_pbe/
+protocsp-download                        # -> ./lemat_parquet_files/compatible_pbe/ (~3 GB)
+protocsp-download --subset unique_pbe    # previous default (LeMat-BulkUnique), not recommended
 protocsp-download --output-dir /path     # custom location
 ```
 
@@ -113,13 +114,21 @@ Alternatively, run the repo script directly:
 python lemat_database_scripts/lemat_parquet_download.py
 ```
 
-Either downloads the LeMat-BulkUnique dataset (unique_pbe configuration) and saves the parquet files to `lemat_parquet_files/unique_pbe/`.
+Either downloads the LeMat-Bulk dataset (`compatible_pbe` configuration, 5.3M structures) and saves the parquet files to `lemat_parquet_files/compatible_pbe/`.
+
+**Why LeMat-Bulk and not LeMat-BulkUnique (the default up to 1.3.x).** LeMat-BulkUnique is a
+de-duplicated subset of LeMat-Bulk, but the de-duplication dropped many experimentally reported
+phases without keeping an equivalent structure: 44% of Materials Project entries are missing,
+including R-3m Bi2Te3 (mp-34202), antifluorite Mg2Si (mp-1367), P-3m1 Mg3Sb2 (mp-2646) and the
+correctly ordered half-Heusler ZrNiSn (mp-924129). On 19 textbook thermoelectrics ProtoCSP returned
+the reported space group for 14 with `compatible_pbe` versus 7 with `unique_pbe`. Including LeMat's
+`non_compatible` configuration made results worse (12/19), so it is not downloaded.
 
 ### Configuration
 
 ProtoCSP is configured to use the parquet files by default:
 
-* The `--index` parameter (of `protocsp` / `main.py`) defaults to `lemat_parquet_files/unique_pbe/`
+* The `--index` parameter (of `protocsp` / `main.py`) defaults to `lemat_parquet_files/compatible_pbe/`
 * No additional configuration is needed if you use the default download location
 
 ### Automatic partitioning (first use)
@@ -134,8 +143,9 @@ straight to it — typical lookups are sub-second even for classes with ~1M
 rows (measured: ~1.4s worst case vs ~40s on raw shards).
 
 * Fully automatic and parallel (uses available cores, memory-bounded at
-  ~10GB peak); a one-time cost of ~1-2 minutes for the full ~5M-structure
-  database
+  ~10GB peak, so run it on a compute node on shared clusters); a one-time cost
+  of ~2-5 minutes (measured: 4m50s and 9.5GB peak for the 5.3M-structure
+  `compatible_pbe`, 8 cores)
 * After the build is validated, the original shards are deleted — the sorted
   file contains identical data, keeping both would double disk usage
 * Re-running the download script later (new shards) triggers an automatic rebuild
@@ -346,8 +356,10 @@ With curation on (default for LeMat), entries of each reduced formula are:
 On 20 textbook thermoelectrics this removes all vacuum and broken picks and
 fixes e.g. ZrNiSn, while keeping correct distorted ground states (SnSe Pnma,
 CaMnO3 Pnma). It cannot recover structures absent from LeMat-Bulk "unique"
-(e.g. R-3m Sb2Te3, antifluorite Mg2Si), so the polymorph caveat below still
-applies. Use `--lemat-curation off` to reproduce 1.3.x rankings.
+(e.g. R-3m Sb2Te3, antifluorite Mg2Si), which is one reason the default
+database is now LeMat-Bulk `compatible_pbe` (see *Loading the LeMat Database*);
+there curation lifts the reported-phase rate from 11/19 to 14/19. The polymorph
+caveat below still applies. Use `--lemat-curation off` to reproduce 1.3.x rankings.
 
 -----
 

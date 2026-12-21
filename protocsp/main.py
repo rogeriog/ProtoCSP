@@ -13,7 +13,7 @@ Options:
     --top-k K           Number of top candidates to generate (default: 5)
     --save-cif          Save generated structures as CIF files
     --verbose           Print detailed progress information
-    --index PATH        Path to LeMat parquet folder, parquet file, or glob pattern (default: lemat_parquet_files/unique_pbe/)
+    --index PATH        Path to LeMat parquet folder, parquet file, or glob pattern (default: lemat_parquet_files/compatible_pbe/)
     --fast              Use fast tensor generation pipeline (requires JSON config file)
 """
 
@@ -506,7 +506,7 @@ def main():
                              'entries. auto (default) = on when --index has the LeMat-Bulk schema.')
     parser.add_argument('--skip-symmetry-analysis', action='store_true', help='Skip spglib symmetry analysis for faster high-throughput generation')
     parser.add_argument('--verbose', action='store_true')
-    parser.add_argument('--index', default='lemat_parquet_files/unique_pbe/', help='Path to LeMat parquet folder, parquet file, or glob pattern')
+    parser.add_argument('--index', default='lemat_parquet_files/compatible_pbe/', help='Path to LeMat parquet folder, parquet file, or glob pattern (default: LeMat-Bulk compatible_pbe as written by protocsp-download)')
     parser.add_argument('--fast', action='store_true', help='Use fast tensor generation pipeline for fixed-topology scenarios (requires JSON config file instead of composition)')
 
     # --- MLIP ARGUMENTS ---

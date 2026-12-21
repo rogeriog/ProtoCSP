@@ -22,10 +22,10 @@ collect_ignore_glob = ["*.txt"]
 
 # Location of the real LeMat parquet database used by the integration tests.
 # Override with PROTOCSP_LEMAT_PARQUET; defaults to the repo-local lemat_parquet/
-# folder (gitignored; download or symlink the parquet shards there).
+# compatible_pbe folder (gitignored; run protocsp-download or symlink the shards there).
 LEMAT_PARQUET = os.environ.get(
     'PROTOCSP_LEMAT_PARQUET',
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_parquet_files', 'unique_pbe'),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lemat_parquet_files', 'compatible_pbe'),
 )
 
 

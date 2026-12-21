@@ -1,7 +1,7 @@
 import polars as pl
 
 # Define the path to your parquet files
-parquet_path = "lemat_parquet_files/unique_pbe/*.parquet"
+parquet_path = "lemat_parquet_files/compatible_pbe/*.parquet"
 
 print("Scanning parquet files (Lazy Mode)...")
 q = pl.scan_parquet(parquet_path)
