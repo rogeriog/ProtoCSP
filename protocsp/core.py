@@ -15,6 +15,7 @@ import re
 import math
 import random
 import itertools
+from fractions import Fraction
 import time
 import string
 from typing import Dict, List, Any, Optional, Tuple, Union
@@ -114,6 +115,60 @@ LEMAT_CROSS_SOURCE_HF_MAX_GAP = 0.5
 # Column names that only the LeMat-Bulk schema carries; their presence switches
 # lemat_curation on when the flag is left at its default (None = auto).
 LEMAT_SCHEMA_MARKERS = ("immutable_id", "cross_compatibility", "lattice_vectors")
+
+# --- Host-first substitution (see ProtoCSP._host_plans / _attempt_host_substitution) ---
+# Why: a doped or alloyed composition such as Pb0.95Sn0.05TiO3 or La0.5Sr0.5MnO3 is a
+# known compound (PbTiO3, LaMnO3) with some sites substituted. Before this rule, none
+# of the strategies looked for that compound:
+#   - the formula's own anonymous class (A0.05B0.95CD3) matches nothing;
+#   - generalized grouping only runs when the written amounts sum to ~2,3,4,5,7 and
+#     ranked parents by element overlap, not amount, so the 5 % Sn made SnTiO3 the
+#     parent of Pb0.95Sn0.05TiO3 and LaSrO3 (no Mn) the parent of La0.5Sr0.5MnO3;
+#   - the doping fallback only searched equiatomic classes (A, AB, ABC...), so
+#     non-1:1 hosts (Mg2Si, SrTiO3) were never seen and the same compositions were
+#     built from solid O or elemental Mg.
+# The notation is taken as the author's statement of what the material is:
+#   - Only formulas with at least one fractional amount take this route. A formula
+#     written with whole numbers (Cs3SbBiI9, Cu2ZnSnS4) names a stoichiometric
+#     compound, possibly ordered, and keeps exact match -> transmutation: reading
+#     Cu2ZnSnS4 as "CuSnS2 with Zn on Sn" would be wrong (Zn2+/Sn4+ order in kesterite).
+#   - Amounts are never rescaled. Fractional elements share sites with partners so
+#     that each site adds up to a whole number at the written scale (Pb0.95+Sn0.05=1
+#     -> PbTiO3). A formula normalized to 1 (Si0.8Ge0.2, Bi0.4Te0.6) is an alloy: it
+#     only finds a host when the merged sites are whole at that scale (Si), otherwise
+#     it keeps the previous strategies (Bi0.4Te0.6 is doped BiTe, not Bi2Te3; a
+#     compound meant as Bi2Te3 is written Bi2Te3).
+#
+# Largest relative deviation of a merged site's written total from its whole number,
+# |total - n| / n. Below n the missing amount is placed as vacancies (Cu1.98Se: 1 %;
+# digenite Cu1.8Se: 10 %), above n it is flagged as possible interstitials. 10 % also
+# rejects half-filled readings such as Cu2.5 -> Cu3 (17 %) in Cu2.5Sn0.5Sb0.5Se3.5,
+# which is half Cu2SnSe3 + half Cu3SbSe4 and has no single host.
+HOST_MAX_SITE_DEVIATION = 0.10
+# An anion-like element (O, S, Se, Te, halogens, N, P, C, B, H) may share a site with a
+# non-anion only when their Pauling electronegativities are this close. This keeps
+# Te on the Sb site of CoSb3 (dX 0.05) and blocks absurd merges such as K into Br.
+HOST_ROLE_SWITCH_MAX_DX = 0.3
+# Electronegativity credit for a dopant/host pair in the same periodic group
+# (Sn->Pb, Hf->Zr, Se->Te), which are the textbook isovalent substitutions.
+HOST_SAME_GROUP_CREDIT = 0.3
+# A cation may sit on an anion-like site (or the reverse) only as a dilute dopant: at
+# most this fraction of the host element's own amount (Te on Sb in CoSb2.9Te0.1: 0.03).
+HOST_ROLE_SWITCH_MAX_SHARE = 0.25
+# Number of distinct site assignments (plans) whose host exists in the database that
+# feed candidates: rank 1 follows the best plan, later ranks show an equally good
+# alternative host (SrMnO3 next to LaMnO3 for La0.5Sr0.5MnO3).
+HOST_MAX_PLANS = 2
+# Bound on database class lookups per composition (each is a parquet scan).
+HOST_MAX_LOOKUPS = 40
+# Transmutation parents are checked for oxidation-state compatibility only when their
+# reduced formula has at most this many atoms (pymatgen's charge-balance enumeration
+# grows combinatorially; larger parents are kept in their similarity order).
+OXI_CHECK_MAX_FORMULA_ATOMS = 40
+# Elements that occupy anion-like sites. C, B and H are included because in carbides,
+# borides and hydrides (and as interstitials in steels) they never share a site with
+# the metals; without them a steel was read as CFe4 with Mn/Cr/Ni on the carbon sites.
+ANION_LIKE = frozenset({'O', 'F', 'S', 'Cl', 'N', 'P', 'Br', 'I', 'Se', 'Te', 'C', 'B', 'H'})
 
 def _pymatgen_to_lemat_anon(anon: str) -> str:
     """Convert pymatgen anonymized formula to LeMat parquet format.
@@ -488,7 +543,7 @@ class ProtoCSP:
                 return None
         return None
 
-    def generate(self, target_composition_str: str, max_bases: int = 3, top_k: int = 5, min_atoms: int = 20, 
+    def generate(self, target_composition_str: str, max_bases: int = 3, top_k: int = 5, min_atoms: Optional[int] = None, 
                  randomize_scaling: bool = False, manual_base_struct: Optional[Structure] = None, manual_base_id: str = "",
                  symmetrize: bool = False, sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
                  sqs_seed: Optional[int] = None, output_disordered: bool = False,
@@ -499,13 +554,23 @@ class ProtoCSP:
             dopant substitutes (overrides the periodic-group / electronegativity guess).
             A value may also be {host symbol: weight} to split one element over several
             sublattices in proportion to the weights (e.g. Tl on both A and B sites).
+            The value 'interstitial' places the element in voids instead of on a site.
         seed: seeds the RNGs driving supercell-size multipliers, farthest-point dopant
             placement, and interstitial insertion. Defaults to 0 so generation is
             reproducible across runs; candidates within one run still differ from each
             other because the RNG sequence advances between attempts. Pass None to
             restore non-deterministic run-to-run diversity.
+        min_atoms: minimum supercell size. None (default) means 20 for the manual-base and
+            reduction/doping paths, and the smallest exact supercell for the host route
+            (a doubled LaMnO3 for La0.5Sr0.5MnO3). An explicit value applies to all paths.
         Returns: List of Dictionaries [{'structure': S, 'id': '...', 'energy_per_atom': ...}, ...]
         """
+        explicit_min_atoms = min_atoms
+        if min_atoms is None:
+            min_atoms = 20
+        # Notes attached to every candidate of this call by _finalize_candidates
+        # (e.g. 'no_host_compound_reading'); reset per call.
+        self._generation_warnings = []
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed % (2 ** 31))
@@ -646,36 +711,8 @@ class ProtoCSP:
         
             if exact_matches_entries:
                 self._debug(f"[DEBUG] Strategy 0: Found {len(exact_matches_entries)} exact matches.")
-                
                 self._debug([[entry['id'], entry['energy_per_atom']] for entry in exact_matches_entries])
-                if getattr(self, 'lemat_curation', False):
-                    # LeMat: raw energies are not comparable across sources (see module
-                    # block); vacuum cells and cross-source outliers were already removed in
-                    # _get_entries. Rank by source-referenced formation energy.
-                    exact_matches_entries.sort(key=self._lemat_hf_key)
-                    selection_label = 'lemat_formation_energy_per_atom_first'
-                else:
-                    # Self-consistent library: lowest energy per atom first; entries
-                    # with no energy go to the bottom.
-                    exact_matches_entries.sort(
-                        key=lambda x: x.get('energy_per_atom') if x.get('energy_per_atom') is not None else math.inf
-                    )
-                    selection_label = 'lowest_energy_per_atom_first'
-
-                limit_exact = top_k * 2
-                processing_subset = exact_matches_entries[:limit_exact]
-                exact_candidate_count = len(exact_matches_entries)
-                
-                hydrated_candidates = []
-                for rank, e in enumerate(processing_subset, start=1):
-                    hydrated = self._hydrate_entry(e)
-                    if hydrated: 
-                        hydrated['method'] = 'Database Exact Match'
-                        hydrated['exact_candidate_count'] = exact_candidate_count
-                        hydrated['exact_candidate_rank'] = rank
-                        hydrated['exact_candidate_selection'] = selection_label
-                        hydrated_candidates.append(hydrated)
-                
+                hydrated_candidates = self._exact_match_candidates(exact_matches_entries, top_k)
                 self._debug(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
                 return self._finalize_candidates(hydrated_candidates, top_k, target_comp=target_comp)
             else:
@@ -683,11 +720,46 @@ class ProtoCSP:
                     examples = [e.get('reduced_formula', 'N/A') for e in entries[:5]]
                     self._debug(f"[DEBUG] Strategy 0 Failed completely. Target: '{target_reduced_formula}'. Top DB Entries: {examples}...")
 
+        # --- Strategy H: Host-first substitution ---
+        # Runs before transmutation, grouping and doping because a doped or alloyed
+        # composition is best described by the known compound it substitutes (see the
+        # HOST_* block at the top of this module). Falls through when no host compound
+        # is in the database, e.g. metal alloys whose only host is an element are still
+        # handled by the reduction/doping path, and new stoichiometries by transmutation.
+        # Only fractional notation takes this route; whole-number formulas name a
+        # stoichiometric (possibly ordered) compound and go on to transmutation.
+        if self._is_fractional_notation(target_comp):
+            host_candidates = self._attempt_host_substitution(
+                target_comp, target_composition_str, top_k=top_k, max_bases=max_bases,
+                min_atoms=explicit_min_atoms, randomize_scaling=randomize_scaling,
+                symmetrize=symmetrize, sqs=sqs, sqs_mode=sqs_mode, sqs_iterations=sqs_iterations,
+                sqs_seed=sqs_seed, output_disordered=output_disordered, site_map=site_map)
+            if host_candidates:
+                self._debug(f"[DEBUG] Strategy H produced {len(host_candidates)} candidates; total {time.time()-t0:.4f}s")
+                return self._finalize_candidates(host_candidates, top_k, target_comp=target_comp)
+            # No compound reproduces the written sites (an alloy of elements, a steel with
+            # interstitial C, or a two-phase nominal composition such as
+            # Cu2.5Sn0.5Sb0.5Se3.5 = Cu2SnSe3 + Cu3SbSe4). The fallback strategies still run;
+            # the note tells the user the result is not a substituted known compound.
+            self._generation_warnings.append('no_host_compound_reading')
+
+        if entries:
             # --- Strategy 1: Transmutation ---
             limit_transmute = 50
             self._debug(f"[DEBUG] Strategy 1: Transmuting top {min(len(entries), limit_transmute)} chemically relevant prototypes...")
             
             ranked_entries = self._rank_prototypes_by_similarity(entries, target_comp)
+            # Charge check (whole-number targets): parents whose sites keep their oxidation
+            # states under the transmutation map come first, parents without a guess next,
+            # incompatible ones last; the similarity order is kept within each group. Element
+            # overlap alone let Cs3CuTeS9 (shares Cs) win for Cs3SbBiI9 over charge-matched
+            # A+3 B3+ C3+ X-9 parents. Only the transmuted shortlist is checked (cheap).
+            if not self._is_fractional_notation(target_comp):
+                shortlist = ranked_entries[:limit_transmute * 4]
+                verdict = {id(e): self._oxidation_compatible(e.get('reduced_formula', ''), target_comp)
+                           for e in shortlist}
+                shortlist.sort(key=lambda e: {True: 0, None: 1, False: 2}[verdict[id(e)]])
+                ranked_entries = shortlist + ranked_entries[limit_transmute * 4:]
 
             t_trans = time.time()
             count_trans = 0
@@ -790,6 +862,10 @@ class ProtoCSP:
     @staticmethod
     def _method_family(method: str) -> str:
         method_lower = (method or '').lower()
+        if method_lower.startswith('host substitution'):
+            # Checked first (before 'exact match (unmodified supercell)', 'sqs', 'doping'): the inner ordering method is kept in the
+            # candidate's 'doping_method', the family records that a host compound was used.
+            return 'host_substitution'
         if 'database exact match' in method_lower:
             return 'exact_database_match'
         if 'manual base (exact match)' in method_lower:
@@ -910,6 +986,12 @@ class ProtoCSP:
                         warnings.append('multiple_exact_database_candidates')
                     if scaled_struct.num_sites > 500:
                         warnings.append('large_generated_supercell')
+                    host_plan = final_entry.get('host_plan') or {}
+                    if host_plan.get('vacancies_placed'):
+                        warnings.append('host_site_vacancies')
+                    if host_plan.get('excess_per_formula_unit'):
+                        warnings.append('host_site_excess_possible_interstitials')
+                    warnings.extend(getattr(self, '_generation_warnings', []))
 
                     final_entry['fidelity'] = {
                         'target_reduced_formula': target_comp.reduced_formula if target_comp is not None else None,
@@ -1287,6 +1369,11 @@ class ProtoCSP:
             if dopant.symbol in hosts_by_symbol:
                 return False
             assignment = (site_map or {}).get(dopant.symbol)
+            # Explicit request (used by the host route for elements written on top of whole
+            # host sites, e.g. the Yb filler in Yb0.2Co4Sb12, whose large radius would
+            # otherwise make the radius test below choose substitution).
+            if assignment == 'interstitial':
+                return True
             if isinstance(assignment, str) and assignment in hosts_by_symbol:
                 return False
             if isinstance(assignment, dict) and all(s in hosts_by_symbol for s in assignment):
@@ -1917,6 +2004,447 @@ class ProtoCSP:
         
         self._debug(f"[DEBUG] Interstitial Insertion: Completed. Structure now has {struct.num_sites} sites.")
         return struct
+
+    # ------------------------------------------------------------------
+    # Exact-match hydration (shared by Strategy 0 and the host route)
+    # ------------------------------------------------------------------
+    def _sort_database_entries(self, entries: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], str]:
+        """Order database entries of one formula, best first, and name the rule used.
+
+        LeMat: raw energies are not comparable across sources (see the LeMat block at the
+        top of this module); vacuum cells and cross-source outliers were already removed in
+        _get_entries, so rank by source-referenced formation energy. Any other library is
+        assumed self-consistent: lowest energy per atom first, entries without energy last.
+        """
+        if getattr(self, 'lemat_curation', False):
+            return sorted(entries, key=self._lemat_hf_key), 'lemat_formation_energy_per_atom_first'
+        return (sorted(entries, key=lambda x: x.get('energy_per_atom')
+                       if x.get('energy_per_atom') is not None else math.inf),
+                'lowest_energy_per_atom_first')
+
+    def _exact_match_candidates(self, exact_entries: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
+        """Hydrate the best database entries whose formula equals the target.
+
+        Factored out of Strategy 0 so the host route returns the same objects, with the same
+        provenance fields, when a composition written as fractions (Bi0.4Te0.6) turns out to
+        be a database compound (Bi2Te3) whose anonymous class the fractional formula misses.
+        """
+        ordered, selection_label = self._sort_database_entries(exact_entries)
+        hydrated_candidates = []
+        for rank, e in enumerate(ordered[:top_k * 2], start=1):
+            hydrated = self._hydrate_entry(e)
+            if hydrated:
+                hydrated['method'] = 'Database Exact Match'
+                hydrated['exact_candidate_count'] = len(ordered)
+                hydrated['exact_candidate_rank'] = rank
+                hydrated['exact_candidate_selection'] = selection_label
+                hydrated_candidates.append(hydrated)
+        return hydrated_candidates
+
+    # ------------------------------------------------------------------
+    # Host-first substitution (Strategy H). Rationale: HOST_* block at module top.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _written_element_order(composition_str: str) -> Dict[str, int]:
+        """Position of each element's first appearance in the composition as written.
+
+        pymatgen's Composition discards the order of the input string. When two elements
+        that can share a site have exactly equal amounts (Sb1 Bi1 in Cs3SbBiI9, La0.5 Sr0.5
+        in La0.5Sr0.5MnO3) nothing in the amounts says which is the host; the order the
+        author wrote them in is the only signal, so the first-written element is taken as
+        the host. Used only to break such ties; unequal amounts always decide.
+        """
+        order: Dict[str, int] = {}
+        for sym in re.findall(r'[A-Z][a-z]?', composition_str or ''):
+            order.setdefault(sym, len(order))
+        return order
+
+    @staticmethod
+    def _formula_key(formula: Optional[str]) -> Optional[Tuple[Tuple[str, int], ...]]:
+        """Order-independent key of an integer formula string ('Cs3I9Sb2' == 'Cs3Sb2I9').
+
+        The host lookup scans whole anonymous classes (ABC3 has ~320k LeMat entries);
+        parsing each formula with pymatgen's Composition there costs seconds, a regex
+        parse costs microseconds. Returns None for formulas it cannot parse exactly
+        (parentheses, fractional amounts), which are then simply not matched.
+        """
+        if not formula or '(' in formula or '.' in formula:
+            return None
+        parts = re.findall(r'([A-Z][a-z]?)(\d*)', formula)
+        if not parts or ''.join(s + n for s, n in parts) != formula:
+            return None
+        counts: Dict[str, int] = defaultdict(int)
+        for sym, num in parts:
+            counts[sym] += int(num) if num else 1
+        g = 0
+        for v in counts.values():
+            g = math.gcd(g, v)
+        return tuple(sorted((s, v // g) for s, v in counts.items()))
+
+    @staticmethod
+    def _host_merge_penalty(dopant: Element, host: Element) -> Optional[float]:
+        """Chemical cost of placing `dopant` on the sites of `host`; None if not allowed.
+
+        Isovalent and similar-electronegativity substitutions are the physically common
+        ones (Sn->Pb, Bi->Sb, Se->Te, Nb->Ti), so the cost is the Pauling electronegativity
+        difference, minus a credit for the same periodic group. Cations and anion-like
+        elements may only swap roles when their electronegativities are nearly equal
+        (Te on the Sb site of CoSb3); otherwise the merge is refused, which keeps the
+        rule from inventing hosts such as K on a Br site.
+        """
+        xd, xh = getattr(dopant, 'X', None), getattr(host, 'X', None)
+        dx = abs(xd - xh) if (xd is not None and xh is not None
+                              and not math.isnan(xd) and not math.isnan(xh)) else 1.0
+        if (dopant.symbol in ANION_LIKE) != (host.symbol in ANION_LIKE) and dx > HOST_ROLE_SWITCH_MAX_DX:
+            return None
+        same_group = getattr(dopant, 'group', -1) == getattr(host, 'group', -2)
+        return dx - (HOST_SAME_GROUP_CREDIT if same_group else 0.0)
+
+    @staticmethod
+    def _is_fractional_notation(target_comp: Composition) -> bool:
+        """True when at least one amount is written as a non-integer (Pb0.95Sn0.05TiO3).
+
+        This is the trigger for the host route: fractional amounts state that elements
+        share sites (a doped compound or an alloy). Whole-number formulas name a
+        stoichiometric compound and keep the exact-match / transmutation path.
+        """
+        return any(abs(a - round(a)) > 1e-8 for a in target_comp.values())
+
+    def _host_plans(self, target_comp: Composition, order: Dict[str, int]) -> List[Dict[str, Any]]:
+        """All ways of reading a fractional formula as a host with substituted sites, best first.
+
+        A plan maps each dopant element to the host element whose sites it occupies. An
+        element can only go on the sites of an element written with at least the same
+        amount (Sn0.05 goes on Pb0.95, never the reverse); hosts cannot themselves be
+        dopants. After merging, every site total must be a whole number at the written
+        scale within HOST_MAX_SITE_DEVIATION; amounts are never rescaled, because the
+        written scale is what says which elements share a site (Pb0.95+Sn0.05 = 1 ->
+        PbTiO3; Zr0.5+Hf0.5 = 1 -> ZrNiSn). A plan with no merges is allowed and means an
+        off-stoichiometric compound (Cu1.98Se -> Cu2Se with Cu vacancies).
+
+        A dopant only goes onto a host whose own written amount is fractional (the host gave
+        part of its site up). An unmerged fractional element too small to fill a site is
+        read as an interstitial addition, if every host site is exactly whole (Yb0.2Co4Sb12
+        -> CoSb3 with Yb in the cages; Na0.02PbTe -> PbTe with added Na, whereas
+        Na0.02Pb0.98Te -> Na on Pb).
+
+        Plans are ranked by (1) fewest dopant or interstitial elements, so a compound that already
+        contains every element wins (Ag0.97CuSe -> AgCuSe, not Cu2Se with Ag on Cu);
+        (2) smallest total site deviation, i.e. fewest vacancies/excess atoms (Sn on Pb
+        fills the A site exactly; Sn on Ti would leave Pb0.95 and Ti1.05); (3) chemical
+        cost of the merges (_host_merge_penalty); (4) written order, for exactly equal
+        amounts only (La0.5Sr0.5MnO3 -> LaMnO3 first, SrMnO3 second).
+        """
+        symbols = [el.symbol for el in target_comp.elements]
+        written = {el.symbol: float(target_comp[el]) for el in target_comp.elements}
+        elems = {s: Element(s) for s in symbols}
+        options = {}
+        for d in symbols:
+            opts = [(None, 0.0, 0)]
+            for h in symbols:
+                if h == d:
+                    continue
+                # Substitution means the host gave up part of its site: Pb0.95 + Sn0.05.
+                # A host written as a whole number (Co4 in Yb0.2Co4Sb12) gave nothing up, so
+                # an element written on top of it is an addition (interstitial/filler), not
+                # a substituent; see the interstitial reading below.
+                if abs(written[h] - round(written[h])) <= 1e-8:
+                    continue
+                tie = abs(written[h] - written[d]) <= 1e-9 * max(written[h], written[d])
+                if not (written[h] > written[d] or tie):
+                    continue
+                pen = self._host_merge_penalty(elems[d], elems[h])
+                if pen is None:
+                    continue
+                if ((d in ANION_LIKE) != (h in ANION_LIKE)
+                        and written[d] > HOST_ROLE_SWITCH_MAX_SHARE * written[h]):
+                    continue
+                # Equal amounts: either element could be the host; the one written later
+                # is the dopant in the preferred reading.
+                order_pen = 1 if tie and order.get(h, 10 ** 6) > order.get(d, 10 ** 6) else 0
+                opts.append((h, pen, order_pen))
+            options[d] = opts
+
+        plans = []
+        for combo in itertools.product(*(options[s] for s in symbols)):
+            mapping = {d: h for d, (h, _, _) in zip(symbols, combo) if h is not None}
+            if any(h in mapping for h in mapping.values()):
+                continue
+            totals: Dict[str, float] = defaultdict(float)
+            for s in symbols:
+                totals[mapping.get(s, s)] += written[s]
+            ints = {el: int(math.floor(a + 0.5)) for el, a in totals.items()}
+            # Interstitial reading: an unmerged fractional element too small to fill a site
+            # of its own (rounds to 0) is an addition to the host (Yb0.2 in Co4Sb12, Cu0.01 in
+            # Bi2Te3). Accepted only when every host site is exactly whole and the additions
+            # are a small fraction of the host atoms; otherwise a normalized steel
+            # (Fe0.8 ... C0.1) would read as an Fe site 10 % empty with C on top.
+            interstitials = {el: totals[el] for el, v in ints.items()
+                             if v == 0 and el not in mapping.values()
+                             and abs(written[el] - round(written[el])) > 1e-8}
+            if interstitials:
+                host_total = sum(a for el, a in totals.items() if el not in interstitials)
+                if (any(abs(totals[el] - ints[el]) > 1e-6 for el in totals if el not in interstitials)
+                        or sum(interstitials.values()) > HOST_MAX_SITE_DEVIATION * host_total):
+                    continue
+                for el in interstitials:
+                    del totals[el], ints[el]
+            if not ints or any(v < 1 for v in ints.values()):
+                continue
+            deviations = {el: (totals[el] - ints[el]) / ints[el] for el in totals}
+            if any(abs(dv) > HOST_MAX_SITE_DEVIATION + 1e-12 for dv in deviations.values()):
+                continue
+            g = 0
+            for v in ints.values():
+                g = math.gcd(g, v)
+            counts = {el: v // g for el, v in ints.items()}
+            plans.append({
+                'site_map': mapping,
+                'interstitials': interstitials,
+                'site_totals': dict(totals),
+                'site_integers': ints,
+                'vacancies': {el: ints[el] - totals[el] for el in totals if ints[el] - totals[el] > 1e-9},
+                'excess': {el: totals[el] - ints[el] for el in totals if totals[el] - ints[el] > 1e-9},
+                'host_counts': counts,
+                'host_key': tuple(sorted(counts.items())),
+                'deviation': sum(abs(totals[el] - ints[el]) for el in totals),
+                'penalty': sum(p for _, p, _ in combo),
+                'order_penalty': sum(o for _, _, o in combo),
+            })
+        plans.sort(key=lambda p: (len(p['site_map']) + len(p['interstitials']), round(p['deviation'], 6),
+                                  round(p['penalty'], 2), p['order_penalty']))
+        return plans
+
+    @staticmethod
+    def _place_vacancies(struct: Structure, element: str, count: int) -> Optional[Structure]:
+        """Remove `count` atoms of `element`, spread as far apart as possible.
+
+        Farthest-point selection, as for dopants, so the vacancies do not cluster. The
+        first vacancy is the lowest-index site, which keeps the result deterministic.
+        """
+        idx = [i for i, site in enumerate(struct) if site.specie.symbol == element]
+        if count <= 0:
+            return struct
+        if count > len(idx):
+            return None
+        frac = np.array([struct[i].frac_coords for i in idx])
+        dist = struct.lattice.get_all_distances(frac, frac)
+        chosen = [0]
+        min_d = dist[0].copy()
+        while len(chosen) < count:
+            nxt = int(np.argmax(min_d))
+            chosen.append(nxt)
+            min_d = np.minimum(min_d, dist[nxt])
+        out = struct.copy()
+        out.remove_sites(sorted(idx[c] for c in chosen))
+        return out
+
+    def _attempt_host_substitution(self, target_comp: Composition, target_composition_str: str,
+                                   top_k: int = 5, max_bases: int = 3, min_atoms: Optional[int] = None,
+                                   randomize_scaling: bool = False, symmetrize: bool = False,
+                                   sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
+                                   sqs_seed: Optional[int] = None, output_disordered: bool = False,
+                                   site_map: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Strategy H: substitute a fractional formula into the known compound it is a variant of.
+
+        Walks the plans from _host_plans and looks each host formula up in the database
+        (one class scan per anonymous formula, cached for this call, at most HOST_MAX_LOOKUPS).
+        The first HOST_MAX_PLANS plans whose host exists are kept; a runner-up only if it
+        substitutes as many elements and deviates no more than the best plan, so it is an
+        equally good reading with another host (SrMnO3 next to LaMnO3), never a worse one.
+
+        Each host entry (best formation energy first) goes through _generate_doped_structure
+        with the plan's site assignment forced via site_map. The cell is the smallest
+        supercell that makes the composition exact, unless the caller set min_atoms
+        explicitly: the commensurate search already guarantees exactness, so the generic
+        20-atom floor of the doping fallback would only inflate e.g. La0.5Sr0.5MnO3.
+
+        Vacancies: when a site's written total is below its whole number (Cu1.98 on the Cu2
+        site of Cu2Se), the structure is built for the filled site and the missing amount is
+        removed from that sublattice by _place_vacancies, in a cell large enough for the
+        vacancy count to be whole. Without this the doping routine keeps every site filled
+        and puts the other elements on the empty sites (Se antisites in Cu1.98Se). Excess
+        above the whole number is not modelled; it is reported in host_plan['excess'] and
+        flagged as possible interstitials.
+
+        Candidates alternate between plans. Returns [] when no host is in the database, so
+        the previous strategies run unchanged. A user site_map overrides the plan.
+        """
+        order = self._written_element_order(target_composition_str)
+        plans = self._host_plans(target_comp, order)
+        if not plans:
+            return []
+        self._debug(f"[DEBUG] Host: {len(plans)} site-merge plans; best: "
+                    f"{[(Composition(p['host_counts']).reduced_formula, p['site_map']) for p in plans[:4]]}")
+
+        cache: Dict[str, List[Dict[str, Any]]] = {}
+        chosen = []
+        for plan in plans:
+            if chosen and (plan['deviation'] > chosen[0][0]['deviation'] + 1e-9
+                           or len(plan['site_map']) != len(chosen[0][0]['site_map'])):
+                continue
+            anon = Composition(plan['host_counts']).anonymized_formula
+            if anon not in cache:
+                if len(cache) >= HOST_MAX_LOOKUPS:
+                    break
+                cache[anon] = self._get_entries(anon)
+            matches = [e for e in cache[anon] if self._formula_key(e.get('reduced_formula')) == plan['host_key']]
+            if not matches:
+                continue
+            host_formula = Composition(plan['host_counts']).reduced_formula
+            ordered, _ = self._sort_database_entries(matches)
+            chosen.append((plan, host_formula, ordered))
+            self._debug(f"[DEBUG] Host: plan {plan['site_map']} -> {host_formula} ({len(matches)} entries, "
+                        f"vacancies {plan['vacancies']}, excess {plan['excess']})")
+            if len(chosen) >= HOST_MAX_PLANS:
+                break
+        if not chosen:
+            return []
+
+        per_plan = []
+        for plan, host_formula, ordered in chosen:
+            host_elements = [Element(s) for s in plan['site_totals']]
+            host_radii = [float(e.atomic_radius) for e in host_elements if e.atomic_radius]
+            mean_radius = float(np.mean(host_radii)) if host_radii else 1.5
+            forced = {}
+            for d, h in plan['site_map'].items():
+                de = Element(d)
+                # Small atoms with no same-group host (C, H, B in metals) are left to the
+                # doping routine's interstitial test instead of being forced onto a site.
+                same_group = any(getattr(he, 'group', -1) == getattr(de, 'group', -2) for he in host_elements)
+                if not same_group and de.atomic_radius and float(de.atomic_radius) / mean_radius < 0.65:
+                    continue
+                forced[d] = h
+            for el in plan['interstitials']:
+                forced[el] = 'interstitial'
+            forced.update(site_map or {})
+
+            # Composition with vacant sites filled by their host element; the vacancies are
+            # cut out afterwards. Amounts that set the cell size: every written amount and
+            # every vacancy amount must be whole in the final cell.
+            filled = {el.symbol: float(target_comp[el]) for el in target_comp.elements}
+            for h, v in plan['vacancies'].items():
+                filled[h] = filled.get(h, 0.0) + v
+            fill_comp = Composition(filled)
+            per_fu = sum(plan['site_integers'].values())
+            denom = 1
+            for amount in list(filled.values()) + list(plan['vacancies'].values()):
+                denom = denom * Fraction(amount).limit_denominator(10 ** 6).denominator // math.gcd(
+                    denom, Fraction(amount).limit_denominator(10 ** 6).denominator)
+            exact_sites = per_fu * denom
+
+            cands = []
+            for base in ordered[:max_bases]:
+                hydrated = self._hydrate_entry(base)
+                if not hydrated:
+                    continue
+                try:
+                    hydrated['parent_space_group'] = SpacegroupAnalyzer(
+                        hydrated['structure'], symprec=0.1).get_space_group_symbol()
+                except Exception:
+                    hydrated['parent_space_group'] = 'Unknown'
+                cell_floor = min_atoms if min_atoms is not None else 1
+                if plan['vacancies']:
+                    # The vacancy count is only whole when the cell holds a multiple of
+                    # exact_sites host atoms; the doping routine only makes the filled
+                    # composition whole, so ask for a common multiple with the parent cell
+                    # (Cu1.8Se on a 6-atom Cu2Se cell: 30 sites, 3 vacancies) unless it
+                    # exceeds MAX_ATOMS, where the count is rounded and reported by fidelity.
+                    n_base = len(hydrated['structure'])
+                    common = n_base * exact_sites // math.gcd(n_base, exact_sites)
+                    cell_floor = max(cell_floor, common if common <= self.MAX_ATOMS else exact_sites)
+                try:
+                    doped = self._generate_doped_structure(
+                        hydrated, host_elements, fill_comp, min_atoms=cell_floor,
+                        randomize_scaling=randomize_scaling, symmetrize=symmetrize, top_k=top_k,
+                        sqs=sqs, sqs_mode=sqs_mode, sqs_iterations=sqs_iterations, sqs_seed=sqs_seed,
+                        output_disordered=output_disordered, site_map=forced) or []
+                except Exception as exc:
+                    self._debug(f"[DEBUG] Host: substitution into {base.get('id')} failed: {exc}")
+                    continue
+                for c in doped:
+                    inner = c.get('method', 'Doping')
+                    removed = {}
+                    if plan['vacancies'] and not c.get('disordered_occupancy'):
+                        struct = c['structure']
+                        n_fu = struct.num_sites / per_fu
+                        for h, v in plan['vacancies'].items():
+                            removed[h] = int(round(v * n_fu))
+                            struct = self._place_vacancies(struct, h, removed[h])
+                            if struct is None:
+                                break
+                        if struct is None:
+                            continue
+                        c['structure'] = struct
+                    c['doping_method'] = inner
+                    vac_txt = (f"; Vacancies: {', '.join(f'{n} {h}' for h, n in removed.items())}"
+                               if removed else '')
+                    c['method'] = f"Host Substitution ({inner}; Base: {host_formula}{vac_txt})"
+                    c['host_plan'] = {
+                        'host_formula': host_formula,
+                        'site_map': dict(plan['site_map']),
+                        'vacancies_per_formula_unit': {h: round(v, 6) for h, v in plan['vacancies'].items()},
+                        'vacancies_placed': removed,
+                        'excess_per_formula_unit': {h: round(v, 6) for h, v in plan['excess'].items()},
+                        'interstitials_per_formula_unit': {el: round(v, 6) for el, v in plan['interstitials'].items()},
+                    }
+                    cands.append(c)
+            if cands:
+                per_plan.append(cands)
+
+        interleaved = []
+        for i in range(max((len(c) for c in per_plan), default=0)):
+            for cands in per_plan:
+                if i < len(cands):
+                    interleaved.append(cands[i])
+        return interleaved
+
+    def _oxidation_states(self, formula: str) -> Optional[Dict[str, int]]:
+        """Most likely oxidation state per element for an integer formula, cached.
+
+        Used to rank transmutation parents (see _oxidation_compatible). pymatgen's
+        charge-balance guess only works for whole-number formulas, which is exactly the
+        case where transmutation runs. Returns None when no charge-balanced guess exists,
+        the formula is fractional, or it is larger than OXI_CHECK_MAX_FORMULA_ATOMS.
+        """
+        cache = self.__dict__.setdefault('_oxi_cache', {})
+        if formula in cache:
+            return cache[formula]
+        result = None
+        try:
+            comp = Composition(formula)
+            if (not self._is_fractional_notation(comp)
+                    and comp.reduced_composition.num_atoms <= OXI_CHECK_MAX_FORMULA_ATOMS):
+                guesses = comp.reduced_composition.oxi_state_guesses()
+                if guesses:
+                    result = {el: int(round(v)) for el, v in guesses[0].items()}
+        except Exception:
+            result = None
+        cache[formula] = result
+        return result
+
+    def _oxidation_compatible(self, parent_formula: str, target_comp: Composition) -> Optional[bool]:
+        """Whether transmuting `parent_formula` into the target keeps every site's charge.
+
+        Transmutation replaces the parent's elements by the target's in electronegativity
+        order (_transmute_structure). The result is chemically sensible only if each
+        replaced element carries the same oxidation state as its replacement: Cu2ZnSnSe4
+        (Cu+, Zn2+, Sn4+, Se2-) is a valid parent for Cu2ZnSnS4, whereas Cs3CuTeS9 is not a
+        valid parent for Cs3SbBiI9 (Sb3+/Bi3+ would sit on Cu/Te sites, I- on S2- sites).
+        Returns None when either side has no oxidation-state guess.
+        """
+        t_ox = self._oxidation_states(target_comp.reduced_formula)
+        p_ox = self._oxidation_states(parent_formula)
+        if t_ox is None or p_ox is None:
+            return None
+        try:
+            p_els = sorted(Composition(parent_formula).elements, key=lambda e: e.X)
+        except Exception:
+            return None
+        t_els = sorted(target_comp.elements, key=lambda e: e.X)
+        if len(p_els) != len(t_els):
+            return False
+        return all(p_ox.get(p.symbol) == t_ox.get(t.symbol) for p, t in zip(p_els, t_els))
 
     def _find_base_entry(self, target_comp: Composition) -> Tuple[Optional[Dict[str, Any]], List[Element]]:
         """

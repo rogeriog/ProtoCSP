@@ -59,8 +59,9 @@ def test_grouping_symmetrize_uses_enumlib():
     )
     library = {"AB": [{"structure": nacl, "id": "nacl", "reduced_formula": "NaCl",
                        "energy_per_atom": -3.0, "nsites": 2}]}
-    candidates = ProtoCSP(library, check_symmetry=False).generate(
-        "K0.5Na0.5Cl", top_k=1, min_atoms=8, sqs=False, symmetrize=True
+    # Called directly: generate() sends K0.5Na0.5Cl to host substitution (NaCl host).
+    candidates = ProtoCSP(library, check_symmetry=False)._attempt_generalized_grouping(
+        Composition("K0.5Na0.5Cl"), sqs=False, symmetrize=True
     )
     assert candidates
     assert "Enumlib" in candidates[0]["method"]
@@ -75,8 +76,9 @@ def test_grouping_default_is_fps_not_enumlib():
     library = {"AB": [{"structure": nacl, "id": "nacl", "reduced_formula": "NaCl",
                        "energy_per_atom": -3.0, "nsites": 2}]}
     start = time.time()
-    candidates = ProtoCSP(library, check_symmetry=False).generate(
-        "K0.5Na0.5Cl", top_k=1, min_atoms=8, sqs=False
+    # Called directly: generate() sends K0.5Na0.5Cl to host substitution (NaCl host).
+    candidates = ProtoCSP(library, check_symmetry=False)._attempt_generalized_grouping(
+        Composition("K0.5Na0.5Cl"), sqs=False
     )
     elapsed = time.time() - start
     assert candidates

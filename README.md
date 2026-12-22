@@ -287,7 +287,7 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 
 | Argument | Description |
 |----------|-------------|
-| `--min-atoms` | Minimum atoms in supercell (default: 20) |
+| `--min-atoms` | Minimum atoms in supercell (default: 20 for the doping paths; the smallest exact supercell for host substitution) |
 | `--max-atoms` | Maximum atoms in generated supercells (default: 1200); lower values can substantially reduce cost for high-throughput solid-solution generation |
 | `--max-composition-mismatch` | Optional maximum allowed target/generated atomic-fraction L1 mismatch; unset by default so approximate candidates are still returned with fidelity warnings |
 | `--randomize-scaling` | Randomize supercell dimensions for diversity |
@@ -328,6 +328,47 @@ To explore new chemical spaces without known starting structures, ProtoCSP queri
 1.  **Retrieval:** Searches an indexed library of anonymized stoichiometries.
 2.  **Chemical Substitution:** Uses fast heuristic element mapping (largely Pauling electronegativity and prototype-family similarity) to construct candidate substitutions. This is a speed-oriented hypothesis-generation step, not proof of oxidation-state or crystallographic-site correctness.
 3.  **Scaling & Validation:** Scales substituted lattice vectors isotropically using atomic-radius heuristics and applies density/overlap sanity checks. Exact unmodified database matches are not rescaled.
+
+### How the formula is read (host substitution)
+
+ProtoCSP takes the way a formula is written as the author's statement of what the
+material is:
+
+* **Whole numbers** (`Bi2Te3`, `Cs3SbBiI9`, `Cu2ZnSnS4`) name a stoichiometric,
+  possibly ordered compound: exact database match, then transmutation of a parent of
+  the same stoichiometry class. Transmutation parents whose sites keep their
+  oxidation states (pymatgen charge-balance guess) are tried first, so a missing
+  Cu2ZnSnS4 comes from a Cu⁺₂M²⁺Sn⁴⁺X²⁻₄ analogue rather than from whatever shares
+  the most elements.
+* **Fractional amounts** (`Pb0.95Sn0.05TiO3`, `Bi2Te2.7Se0.3`, `La0.5Sr0.5MnO3`)
+  describe substituted sites. ProtoCSP merges each fractional element into the site
+  of a more abundant, chemically similar element so that every site adds up to a
+  whole number **at the written scale** (Pb0.95 + Sn0.05 = 1 → PbTiO3), looks that
+  host compound up, and substitutes in the smallest supercell that reproduces the
+  composition exactly (100 atoms for Pb0.95Sn0.05TiO3, a doubled LaMnO3 for
+  La0.5Sr0.5MnO3). Equal amounts are resolved by the order they are written in
+  (La first → LaMnO3; the SrMnO3 reading is offered as the next candidate).
+  Metadata: `method_family: host_substitution` and a `host_plan` record.
+* **Amounts are never rescaled.** A formula normalized to 1 is read as an alloy:
+  `Si0.8Ge0.2` → Si with Ge; `Bi0.4Te0.6` is *not* Bi2Te3 (write `Bi2Te3` for that)
+  and is built by the doping path. Steels (`Fe0.8C0.1Mn0.05Cr0.03Ni0.02`) have no
+  host compound because C does not share the metal site, so the Fe-based doping path
+  with interstitial C runs as before.
+* **Off-stoichiometry.** A site written below its whole number becomes vacancies on
+  that sublattice (`Cu1.98Se` → Cu2Se with 1 Cu removed per 50 formula units), up to
+  10 % per site; above it, the excess is flagged (`host_site_excess_possible_interstitials`)
+  but not modelled.
+* **Substituted vs. added.** An element only substitutes into a site whose own amount
+  is fractional (`Na0.02Pb0.98Te`: Na on Pb). Written on top of whole sites it is an
+  addition and goes into voids (`Yb0.2Co4Sb12`: CoSb3 with Yb in the cages;
+  `Na0.02PbTe`: PbTe with added Na), recorded as `interstitials_per_formula_unit`.
+* **No host reading.** When no compound reproduces the written sites (e.g.
+  `Cu2.5Sn0.5Sb0.5Se3.5` = Cu2SnSe3 + Cu3SbSe4, a two-phase nominal composition), the
+  earlier strategies run and the candidates carry `no_host_compound_reading`.
+
+Site choice uses amounts, cation/anion role and electronegativity only; it does not
+consider coordination, so dopants whose preferred site differs from the one these
+rules suggest should be given explicitly with `--site-map`.
 
 ### LeMat curation
 

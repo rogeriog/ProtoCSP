@@ -184,7 +184,11 @@ def test_grouping_approximant_fidelity_and_opt_in_rejection():
     seed()
     nacl = Structure.from_spacegroup("Fm-3m", Lattice.cubic(5.64), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]])
     lib = {"AB": [entry(nacl, "nacl", -3.0)]}
-    cands = ProtoCSP(lib).generate("K0.3Na0.7Cl", top_k=2)
+    target = Composition("K0.3Na0.7Cl")
+    # generate() now reads K0.3Na0.7Cl as NaCl with K on Na (exact, host route), so the
+    # grouping path's approximant reporting is exercised directly.
+    csp = ProtoCSP(lib)
+    cands = csp._finalize_candidates(csp._attempt_generalized_grouping(target), 2, target_comp=target)
     assert cands
     fidelity = cands[0]["fidelity"]
     assert fidelity["composition_exact"] is False
@@ -192,7 +196,13 @@ def test_grouping_approximant_fidelity_and_opt_in_rejection():
     assert "generated_composition_mismatch_moderate" in cands[0]["warnings"]
 
     seed()
-    assert ProtoCSP(lib, max_composition_mismatch=0.01).generate("K0.3Na0.7Cl", top_k=2) == []
+    strict = ProtoCSP(lib, max_composition_mismatch=0.01)
+    assert strict._finalize_candidates(strict._attempt_generalized_grouping(target), 2, target_comp=target) == []
+
+    seed()
+    host = ProtoCSP(lib).generate("K0.3Na0.7Cl", top_k=1)[0]
+    assert host["method_family"] == "host_substitution"
+    assert host["fidelity"]["composition_exact"] is True
 
 
 def test_verbose_controls_debug_output(capsys):

@@ -125,6 +125,10 @@ def write_generation_metadata(candidates: List[dict], args, generation_time: flo
             # vacuum/low-density cells were removed for the formula.
             "lemat_formation_energy_per_atom_eV": entry.get('lemat_formation_energy_per_atom'),
             "lemat_volume_outliers_removed": entry.get('lemat_volume_outliers_removed'),
+            # Host-first substitution provenance (None for other methods): the database
+            # compound used as host, which target element went onto which host site, and
+            # how far the merged composition was from that integer host formula.
+            "host_plan": entry.get('host_plan'),
             "formation_energy_per_atom_eV": entry.get('formation_energy_per_atom') if args.mlip else None,
             "total_energy_per_atom_eV": entry.get('energy_per_atom') if args.mlip else None,
             "total_energy_eV": entry.get('total_energy') if args.mlip else None
@@ -454,6 +458,19 @@ def print_advisories(candidates: List[dict]) -> None:
         ),
         'large_generated_supercell': 'large generated supercell: consider lowering --max-atoms or using --skip-symmetry-analysis for throughput',
         'missing_target_elements': 'missing target elements: the dopant is too dilute for this cell; increase --min-atoms',
+        'host_site_vacancies': (
+            'vacancies: a site of the host compound is written below its whole number '
+            '(e.g. Cu1.98Se), so the missing atoms were removed from that sublattice'
+        ),
+        'host_site_excess_possible_interstitials': (
+            'site excess: a site is written above its whole number (e.g. Cu2.02Se); the excess '
+            'may be interstitial and is not modelled, so the composition is approximate'
+        ),
+        'no_host_compound_reading': (
+            'no host compound: no database compound reproduces the written sites (an alloy of '
+            'elements, interstitials, or a two-phase nominal composition); the structure comes '
+            'from the fallback strategies and is not a substituted known compound'
+        ),
         'disordered_occupancy_output': (
             'disordered occupancy output: partially occupied sites are not valid input for relaxation/DFT; '
             'use them for analysis or as input to an ordering workflow'
@@ -480,7 +497,7 @@ def main():
     parser.add_argument('--max-bases', type=int, default=3, help='Maximum number of different parent structures to use')
     parser.add_argument('--base-cif', type=str, default=None, help='Path to a manual CIF file to use as the structural base.')
 
-    parser.add_argument('--min-atoms', type=int, default=20, help='Minimum atoms in supercell to ensure stoichiometric accuracy')
+    parser.add_argument('--min-atoms', type=int, default=None, help='Minimum atoms in supercell (default: 20 for the doping paths; smallest exact supercell for host substitution of fractional formulas)')
     parser.add_argument('--max-atoms', type=int, default=1200, help='Maximum atoms in generated supercells (default: 1200)')
     parser.add_argument('--max-composition-mismatch', type=float, default=None, help='Optional maximum allowed target/generated atomic-fraction L1 mismatch')
     parser.add_argument('--randomize-scaling', action='store_true', help='Slightly randomize supercell dimensions for more diversity')
