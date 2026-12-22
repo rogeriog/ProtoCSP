@@ -466,6 +466,15 @@ def print_advisories(candidates: List[dict]) -> None:
             'site excess: a site is written above its whole number (e.g. Cu2.02Se); the excess '
             'may be interstitial and is not modelled, so the composition is approximate'
         ),
+        'transmutation_charge_mismatch': (
+            'transmutation charge mismatch: the parent prototype\'s sites carry different oxidation states '
+            'than the target elements placed on them; no charge-consistent parent of this stoichiometry '
+            'class was found, treat the structure as a weak hypothesis'
+        ),
+        'transmutation_charge_unverified': (
+            'transmutation charge unverified: the parent prototype has no charge-balanced oxidation-state '
+            'reading, so site-charge consistency could not be checked; treat the structure as a weak hypothesis'
+        ),
         'no_host_compound_reading': (
             'no host compound: no database compound reproduces the written sites (an alloy of '
             'elements, interstitials, or a two-phase nominal composition); the structure comes '

@@ -339,7 +339,9 @@ material is:
   the same stoichiometry class. Transmutation parents whose sites keep their
   oxidation states (pymatgen charge-balance guess) are tried first, so a missing
   Cu2ZnSnS4 comes from a Cu⁺₂M²⁺Sn⁴⁺X²⁻₄ analogue rather than from whatever shares
-  the most elements.
+  the most elements. A transmutation whose parent fails this check is still returned
+  when nothing better exists, but carries `transmutation_charge_mismatch` or
+  `transmutation_charge_unverified`.
 * **Fractional amounts** (`Pb0.95Sn0.05TiO3`, `Bi2Te2.7Se0.3`, `La0.5Sr0.5MnO3`)
   describe substituted sites. ProtoCSP merges each fractional element into the site
   of a more abundant, chemically similar element so that every site adds up to a

@@ -229,6 +229,11 @@ def test_whole_number_formula_keeps_transmutation_with_charge_check():
     assert all(c["method_family"] != "host_substitution" for c in cands)
     assert cands[0]["method_family"] == "transmutation"
     assert same(cands[0]["parent_formula"], "Rb3InGaBr9")
+    assert not any(w.startswith("transmutation_charge") for w in cands[0]["warnings"])
+    # With only the charge-inconsistent parent available it is still used, but flagged.
+    only_bad = ProtoCSP(library(entry(cs3cutes9, "cs3cutes9", -4.0)), check_symmetry=False).generate("Cs3SbBiI9", top_k=1)
+    assert only_bad[0]["method_family"] == "transmutation"
+    assert {"transmutation_charge_mismatch", "transmutation_charge_unverified"} & set(only_bad[0]["warnings"])
 
 
 def test_oxidation_compatibility():

@@ -760,6 +760,9 @@ class ProtoCSP:
                            for e in shortlist}
                 shortlist.sort(key=lambda e: {True: 0, None: 1, False: 2}[verdict[id(e)]])
                 ranked_entries = shortlist + ranked_entries[limit_transmute * 4:]
+                charge_verdict = {e.get('id'): verdict[id(e)] for e in shortlist}
+            else:
+                charge_verdict = None
 
             t_trans = time.time()
             count_trans = 0
@@ -771,6 +774,12 @@ class ProtoCSP:
                 
                 candidate = self._transmute_structure(parent, target_comp)
                 if candidate:
+                    if charge_verdict is not None:
+                        # Kept on the candidate so _finalize_candidates can warn when the parent's
+                        # sites do not keep their charge (False) or cannot be checked (None, e.g.
+                        # Cs3CuS9Te for Cs3SbBiI9: the transmutation may still be used, but the
+                        # user should know it is not charge-consistent).
+                        candidate['oxidation_compatible'] = charge_verdict.get(e.get('id'))
                     guesses.append(candidate)
                     count_trans += 1
             self._debug(f"[DEBUG] Strategy 1 generated {count_trans} candidates in {time.time()-t_trans:.4f}s")
@@ -991,6 +1000,11 @@ class ProtoCSP:
                         warnings.append('host_site_vacancies')
                     if host_plan.get('excess_per_formula_unit'):
                         warnings.append('host_site_excess_possible_interstitials')
+                    if 'oxidation_compatible' in final_entry:
+                        if final_entry['oxidation_compatible'] is False:
+                            warnings.append('transmutation_charge_mismatch')
+                        elif final_entry['oxidation_compatible'] is None:
+                            warnings.append('transmutation_charge_unverified')
                     warnings.extend(getattr(self, '_generation_warnings', []))
 
                     final_entry['fidelity'] = {
