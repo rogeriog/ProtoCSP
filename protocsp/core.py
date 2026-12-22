@@ -139,12 +139,21 @@ LEMAT_SCHEMA_MARKERS = ("immutable_id", "cross_compatibility", "lattice_vectors"
 #     it keeps the previous strategies (Bi0.4Te0.6 is doped BiTe, not Bi2Te3; a
 #     compound meant as Bi2Te3 is written Bi2Te3).
 #
-# Largest relative deviation of a merged site's written total from its whole number,
-# |total - n| / n. Below n the missing amount is placed as vacancies (Cu1.98Se: 1 %;
-# digenite Cu1.8Se: 10 %), above n it is flagged as possible interstitials. 10 % also
-# rejects half-filled readings such as Cu2.5 -> Cu3 (17 %) in Cu2.5Sn0.5Sb0.5Se3.5,
+# Largest relative deficit of a merged site's written total below its whole number,
+# (n - total) / n, placed as vacancies (Cu1.98Se: 1 %; digenite Cu1.8Se: 10 %). 10 %
+# also rejects half-filled readings such as Cu2.5 -> Cu3 (17 %) in Cu2.5Sn0.5Sb0.5Se3.5,
 # which is half Cu2SnSe3 + half Cu3SbSe4 and has no single host.
 HOST_MAX_SITE_DEVIATION = 0.10
+# Atoms written on top of a host are additions (interstitials): an element that has no
+# site of its own (the Tl0.7 filler of Tl0.7Co4Sn0.75Sb11.25 = CoSb3 + Tl) and the amount
+# of a site above its whole number (Mg3.5Sb2 = Mg3Sb2 + 0.5 Mg, the usual Mg-rich
+# synthesis; Cu2.04Se). Their total may be at most this fraction of the host atoms.
+# Why 15 %: the Mg-rich Mg3Sb2 compositions in sysTEm (Mg3.5 plus 0.03 Gd on Mg: 10.6 %)
+# fit, while Cu2.5Sn0.5Sb0.5Se3.5 read as Cu2SnSe3 + 0.5 Cu + 0.5 Se (16.7 %), a
+# two-phase nominal composition, does not. Before this rule excess on a site was turned
+# into antisites by the doping step and a filler written >= 0.5 (rounding to a site of
+# its own) found no host at all, so these formulas fell back to elemental parents.
+HOST_MAX_ADDITION_SHARE = 0.15
 # An anion-like element (O, S, Se, Te, halogens, N, P, C, B, H) may share a site with a
 # non-anion only when their Pauling electronegativities are this close. This keeps
 # Te on the Sb site of CoSb3 (dX 0.05) and blocks absurd merges such as K into Br.
@@ -155,6 +164,14 @@ HOST_SAME_GROUP_CREDIT = 0.3
 # A cation may sit on an anion-like site (or the reverse) only as a dilute dopant: at
 # most this fraction of the host element's own amount (Te on Sb in CoSb2.9Te0.1: 0.03).
 HOST_ROLE_SWITCH_MAX_SHARE = 0.25
+# A dopant making up more than HOST_ROLE_SWITCH_MAX_SHARE of its host's amount is a major
+# constituent; it may share the site only when chemically close to the host (Pauling dX
+# at most this, or the same group): La/Sr (0.15), Zr/Hf, Ti/Zr (0.21), Bi/Sb, Ge/Pb and
+# Si/Sn (same group) are solid solutions, whereas Sb1.5 on Mg3.07 (0.74), Sb11.07 on
+# Yb13.43 (0.95) or Ba8 on Sn30 (1.07) erase the anion sublattice of a Zintl phase and
+# produced elemental Mg/Yb/Sn hosts. (Sb is not in ANION_LIKE because in alloys and
+# skutterudites it is not an anion, so this check is by amount and electronegativity.)
+HOST_MAJOR_MERGE_MAX_DX = 0.5
 # Number of distinct site assignments (plans) whose host exists in the database that
 # feed candidates: rank 1 follows the best plan, later ranks show an equally good
 # alternative host (SrMnO3 next to LaMnO3 for La0.5Sr0.5MnO3).
@@ -218,7 +235,13 @@ class ProtoCSP:
         self.verbose = verbose
         self.check_symmetry = check_symmetry
         self.max_composition_mismatch = max_composition_mismatch
-        self.MAX_ATOMS = 1200
+        # Hard ceiling on generated cells (lattice sites plus interstitials). 1000 keeps a
+        # generated structure usable for featurization and MLIP relaxation; a dilute or
+        # many-decimal composition that would need more is built at the closest
+        # representable composition instead (see _closest_supercell and the
+        # 'dopant_concentration_raised' warning). Raise it explicitly (--max-atoms) to allow
+        # larger cells.
+        self.MAX_ATOMS = 1000
 
         self.is_parquet_mode = False
         self.parquet_lf = None
@@ -797,6 +820,8 @@ class ProtoCSP:
         self._debug(f"[DEBUG] Strategy 2 generated {len(mixed_candidates)} candidates in {time.time()-t_group:.4f}s")
         
         if mixed_candidates:
+            mixed_candidates = [self._repair_composition(c, target_comp, min_atoms=explicit_min_atoms)
+                                for c in mixed_candidates]
             guesses.extend(mixed_candidates)
             return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
 
@@ -859,6 +884,47 @@ class ProtoCSP:
         self._debug(f"[DEBUG] Total time: {time.time()-t0:.4f}s")
         return self._finalize_candidates(guesses, top_k, target_comp=target_comp)
         
+    def _repair_composition(self, candidate: Dict[str, Any], target_comp: Composition,
+                            min_atoms: Optional[int] = None) -> Dict[str, Any]:
+        """Re-dope an approximant on its own framework until the composition matches the target.
+
+        Generalized grouping fills the parent's sites with whole atoms in the parent cell,
+        so its structures are approximants (Mg3.07Sb1.5Bi0.47Se0.03 came out as Mg3BiSb
+        without Se, L1 0.02; Ge0.7Te0.7Ag0.3Sn0.3Se0.6 at L1 0.08). Their framework is
+        kept, and the doping routine (supercell + substitution/interstitials, same cell
+        rules and atom limit) moves the counts to the target. The repaired structure
+        replaces the approximant only when it is closer to the target; the method records
+        the repair and the inner doping method is kept in 'doping_method'.
+        """
+        struct = candidate['structure']
+        before = self._composition_l1_mismatch(target_comp, struct.composition)
+        if before <= 1e-8:
+            return candidate
+        base_entry = {
+            'structure': struct,
+            'id': candidate.get('id'),
+            'reduced_formula': candidate.get('parent_formula'),
+            'parent_space_group': candidate.get('parent_space_group', 'Unknown'),
+        }
+        try:
+            repaired = self._generate_doped_structure(
+                base_entry, list(struct.composition.elements), target_comp,
+                min_atoms=min_atoms if min_atoms is not None else 1, top_k=1)
+        except Exception as exc:
+            self._debug(f"[DEBUG] Composition repair of {candidate.get('id')} failed: {exc}")
+            return candidate
+        if not repaired:
+            return candidate
+        new_struct = repaired[0]['structure']
+        if self._composition_l1_mismatch(target_comp, new_struct.composition) >= before - 1e-12:
+            return candidate
+        out = dict(candidate)
+        out['structure'] = new_struct
+        out['doping_method'] = repaired[0].get('method')
+        out['method'] = f"{candidate.get('method', '')} + composition repair"
+        out['composition_repair'] = {'l1_before': round(before, 6)}
+        return out
+
     @staticmethod
     def _composition_l1_mismatch(comp_a: Composition, comp_b: Composition) -> float:
         amounts_a = comp_a.get_el_amt_dict()
@@ -988,6 +1054,19 @@ class ProtoCSP:
                         generated_symbols = {getattr(e, 'symbol', str(e)) for e in scaled_struct.composition.elements}
                         if target_symbols - generated_symbols:
                             warnings.append('missing_target_elements')
+                        # A dilute element that the atom limit could not represent is raised
+                        # to one atom instead of being dropped (_generate_doped_structure,
+                        # _attempt_host_substitution); say so when the generated fraction is
+                        # well above the written one (>= 1.5x), and record both fractions.
+                        tgt = target_comp.fractional_composition
+                        gen = scaled_struct.composition.fractional_composition
+                        raised = {sym: {'target': round(float(tgt[sym]), 6), 'generated': round(float(gen[sym]), 6)}
+                                  for sym in target_symbols
+                                  if gen[sym] > 0 and gen[sym] >= 1.5 * tgt[sym] and gen[sym] - tgt[sym] > 1e-6}
+                        host_raised = (final_entry.get('host_plan') or {}).get('defects_raised') or {}
+                        if raised or host_raised:
+                            warnings.append('dopant_concentration_raised')
+                            final_entry['raised_concentrations'] = {**raised, **host_raised}
 
                     if final_entry.get('disordered_occupancy'):
                         warnings.append('disordered_occupancy_output')
@@ -998,8 +1077,8 @@ class ProtoCSP:
                     host_plan = final_entry.get('host_plan') or {}
                     if host_plan.get('vacancies_placed'):
                         warnings.append('host_site_vacancies')
-                    if host_plan.get('excess_per_formula_unit'):
-                        warnings.append('host_site_excess_possible_interstitials')
+                    if host_plan.get('excess_inserted') or host_plan.get('interstitials_per_formula_unit'):
+                        warnings.append('host_site_interstitials')
                     if 'oxidation_compatible' in final_entry:
                         if final_entry['oxidation_compatible'] is False:
                             warnings.append('transmutation_charge_mismatch')
@@ -1082,28 +1161,61 @@ class ProtoCSP:
         except ValueError:
             return None
 
+    @staticmethod
+    def _most_cubic_shape(struct: Structure, k: int) -> List[int]:
+        """Factorization [i, j, l] of the multiplier k (i*j*l = k) with the most equal edges."""
+        a, b, c = struct.lattice.abc
+        shapes = [(i, j, k // (i * j)) for i in range(1, k + 1) if k % i == 0
+                  for j in range(1, k // i + 1) if (k // i) % j == 0]
+
+        def anisotropy(s):
+            edges = (s[0] * a, s[1] * b, s[2] * c)
+            return max(edges) / min(edges)
+        return list(min(shapes, key=anisotropy))
+
     def _commensurate_scaling(self, struct: Structure, fractions: Dict[Any, float],
-                              min_sites: int) -> Optional[List[int]]:
+                              min_sites: int, max_sites: Optional[int] = None) -> Optional[List[int]]:
         """Smallest supercell [a, b, c] whose site count makes every element count an integer.
 
         Without this, a base cell larger than min_sites is kept as is and the per-element
         rounding below changes the stoichiometry (e.g. Cd3Ni on 6 B sites becomes Cd4Ni2).
         Among factorizations of the chosen multiplier, the most nearly cubic one is returned.
+        Cells above max_sites (default MAX_ATOMS) are not considered.
         """
         n = struct.num_sites
-        a, b, c = struct.lattice.abc
+        cap = self.MAX_ATOMS if max_sites is None else max_sites
         k_min = max(1, math.ceil(min_sites / n))
-        for k in range(k_min, self.MAX_ATOMS // n + 1):
+        for k in range(k_min, cap // n + 1):
             sites = n * k
             if any(abs(f * sites - round(f * sites)) > 1e-6 for f in fractions.values()):
                 continue
-            shapes = [(i, j, k // (i * j)) for i in range(1, k + 1) if k % i == 0
-                      for j in range(1, k // i + 1) if (k // i) % j == 0]
-            def anisotropy(s):
-                edges = (s[0] * a, s[1] * b, s[2] * c)
-                return max(edges) / min(edges)
-            return list(min(shapes, key=anisotropy))
+            return self._most_cubic_shape(struct, k)
         return None
+
+    def _closest_supercell(self, struct: Structure, fractions: Dict[Any, float],
+                           min_sites: int, max_sites: int) -> Optional[List[int]]:
+        """Supercell up to max_sites whose integer counts come closest to the fractions.
+
+        Used when no cell within the atom limit makes the composition exact (a dopant at
+        0.1 % in Mg2Si0.999Bi0.001, or amounts with many decimals). Before this, the
+        fallback built a cell of only ~1/(smallest fraction) atoms and rounded, so Pb1.006
+        S0.6Se0.4 became an 8-atom PbS cell (L1 error 0.10) and trace dopants rounded to
+        zero and disappeared. Every element present gets at least one atom, as the counts
+        are built in _generate_doped_structure; the error is the summed |count - f*sites|
+        per site, and ties go to the smaller cell.
+        """
+        n = struct.num_sites
+        k_min = max(1, math.ceil(min_sites / n))
+        k_max = max_sites // n
+        if k_max < k_min:
+            return None
+        best = None
+        for k in range(k_min, k_max + 1):
+            sites = n * k
+            err = sum(abs(max(1, round(f * sites)) - f * sites) for f in fractions.values() if f > 0) / sites
+            if best is None or err < best[0] - 1e-12:
+                best = (err, k)
+        return self._most_cubic_shape(struct, best[1])
 
     @staticmethod
     def _integer_counts_from_fractions(fractions: Dict[str, float], n_sites: int) -> Dict[str, int]:
@@ -1315,9 +1427,16 @@ class ProtoCSP:
                                   min_atoms: int = 20, randomize_scaling: bool = False, symmetrize: bool = False, top_k: int = 1,
                                   sqs: bool = False, sqs_mode: str = 'random', sqs_iterations: int = 100000,
                                   sqs_seed: Optional[int] = None, output_disordered: bool = False,
-                                  site_map: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+                                  site_map: Optional[Dict[str, Any]] = None,
+                                  max_atoms: Optional[int] = None) -> Optional[List[Dict[str, Any]]]:
         """
         Generates doped supercell. Handles 1->N element mapping (Solid Solution Base).
+
+        Cell size: the smallest cell that makes the composition exact, up to max_atoms
+        (default MAX_ATOMS, counting interstitials too); if none exists, the cell up to that
+        limit with the closest composition, where every target element keeps at least one
+        atom (a dopant too dilute for the cell is raised to one atom and flagged by
+        _finalize_candidates as 'dopant_concentration_raised' instead of being dropped).
 
         Ordering of the mixed (substituted) sublattices is controlled by mutually
         exclusive options that produce physically different objects:
@@ -1413,20 +1532,23 @@ class ProtoCSP:
         valid_fractions = [f for f in lattice_fractions.values() if f > 0]
         min_fraction = min(valid_fractions) if valid_fractions else 1.0
         needed_atoms = int(math.ceil(1.0 / min_fraction))
+        # Lattice sites allowed so that lattice + interstitials stays within the atom limit.
+        atom_cap = self.MAX_ATOMS if max_atoms is None else max_atoms
+        lattice_cap = max(1, int(math.floor(atom_cap / (1.0 + sum(lattice_fractions[e] for e in interstitial_elements)))))
         if sqs:
             # A single minority atom per sublattice leaves no pair correlations to
             # optimize, and tiny cells can fail inside sqsgenerator outright, so
             # scale up until the rarest lattice species is non-trivial. This only
             # raises the floor; larger user min_atoms still win, and MAX_ATOMS caps it.
             sqs_needed = int(math.ceil(SQS_MINORITY_ATOM_TARGET / min_fraction))
-            if sqs_needed > self.MAX_ATOMS:
+            if sqs_needed > lattice_cap:
                 print(f"[WARNING] SQS minority target would require {sqs_needed} lattice atoms, "
-                      f"beyond --max-atoms ({self.MAX_ATOMS}); correlations will be underresolved.")
-                sqs_needed = self.MAX_ATOMS
+                      f"beyond --max-atoms ({atom_cap}); correlations will be underresolved.")
+                sqs_needed = lattice_cap
             needed_atoms = max(needed_atoms, sqs_needed)
-        target_cluster_size = max(needed_atoms, min_atoms) 
-        target_cluster_size = min(target_cluster_size, self.MAX_ATOMS)
-        
+        target_cluster_size = max(needed_atoms, min_atoms)
+        target_cluster_size = min(target_cluster_size, lattice_cap)
+
         current_size = transmuted_base.num_sites
         pieces = dict(lattice_fractions)
         for el in target_comp.elements:
@@ -1434,8 +1556,13 @@ class ProtoCSP:
             if isinstance(split, dict):
                 total_w = sum(split.values())
                 pieces.update({(el, h): lattice_fractions[el] * w / total_w for h, w in split.items()})
-        commensurate = None if randomize_scaling else self._commensurate_scaling(
-            transmuted_base, pieces, target_cluster_size)
+        commensurate = None
+        if not randomize_scaling:
+            # Exact cell from the requested floor upward; if a min_atoms floor above the
+            # exact sizes or the atom limit leaves none, the closest composition within
+            # the limit (every element kept, dilute ones raised to one atom).
+            commensurate = (self._commensurate_scaling(transmuted_base, pieces, target_cluster_size, lattice_cap)
+                            or self._closest_supercell(transmuted_base, pieces, target_cluster_size, lattice_cap))
 
         if commensurate:
             scaling_matrix = commensurate
@@ -1460,8 +1587,13 @@ class ProtoCSP:
                 scale_a += random.randint(0, 1)
                 scale_b += random.randint(0, 1)
                 scale_c += random.randint(0, 1)
-                
-            scaling_matrix = [scale_a, scale_b, scale_c]
+            # Rounding the edges up can overshoot the atom limit (a 1,536-atom cell for a
+            # 1,200 limit); shrink the longest repeated edge until the cell fits.
+            scales = [scale_a, scale_b, scale_c]
+            while scales[0] * scales[1] * scales[2] * current_size > lattice_cap and max(scales) > 1:
+                longest = max((i for i in range(3) if scales[i] > 1), key=lambda i: scales[i] * (a, b, c)[i])
+                scales[longest] -= 1
+            scaling_matrix = scales
         else:
             scaling_matrix = [1, 1, 1]
             
@@ -1485,7 +1617,14 @@ class ProtoCSP:
         # 3. Targeted Doping & Substitution Logic
         total_sites = supercell.num_sites
         goal_counts = {e: int(round(lattice_fractions[e] * total_sites)) for e in target_comp.elements}
-        
+        # Every element of the target keeps at least one atom: when the cell (capped by the
+        # atom limit) is too small for a dilute dopant, the dopant is raised to one atom
+        # rather than silently dropped (Bi0.001 in Mg2Si0.999Bi0.001 used to vanish from a
+        # 1,344-atom cell). The raise is reported by _finalize_candidates.
+        for e in target_comp.elements:
+            if lattice_fractions[e] > 0 and goal_counts[e] == 0:
+                goal_counts[e] = 1
+
         lattice_goal_sum = sum(goal_counts[e] for e in lattice_elements)
         diff = total_sites - lattice_goal_sum
         if diff and lattice_elements:
@@ -2137,21 +2276,41 @@ class ProtoCSP:
         off-stoichiometric compound (Cu1.98Se -> Cu2Se with Cu vacancies).
 
         A dopant only goes onto a host whose own written amount is fractional (the host gave
-        part of its site up). An unmerged fractional element too small to fill a site is
-        read as an interstitial addition, if every host site is exactly whole (Yb0.2Co4Sb12
-        -> CoSb3 with Yb in the cages; Na0.02PbTe -> PbTe with added Na, whereas
-        Na0.02Pb0.98Te -> Na on Pb).
+        part of its site up). A dopant above HOST_ROLE_SWITCH_MAX_SHARE of the host amount
+        must also be chemically close to it (HOST_MAJOR_MERGE_MAX_DX): otherwise Sb2 was
+        merged onto Mg3.5 and Sb1.5 onto Mg3.07, giving elemental Mg hosts.
 
-        Plans are ranked by (1) fewest dopant or interstitial elements, so a compound that already
+        Additions (interstitials), at most HOST_MAX_ADDITION_SHARE of the host atoms in
+        total and never together with vacancies (a normalized steel Fe0.8 ... C0.1 would
+        otherwise read as an Fe site 10 % empty with C on top):
+          - an unmerged fractional element may be read as an addition instead of a site of
+            its own (Yb0.2Co4Sb12 -> CoSb3 with Yb in the cages; Tl0.7Co4Sn0.75Sb11.25 ->
+            CoSb3 with Sn on Sb and Tl added; Na0.02PbTe -> PbTe with added Na, whereas
+            Na0.02Pb0.98Te -> Na on Pb);
+          - sites written above their whole numbers, beyond what other sites lack, keep the
+            whole numbers and the net extra is added (Cu2.04Se -> Cu2Se + 0.04 Cu;
+            Mg3.5Sb2 -> Mg3Sb2 + 0.5 Mg). Both the nearest whole number and the one below
+            are tried, so an excess beyond HOST_MAX_SITE_DEVIATION is still a reading when
+            the deficit to the next whole number is too large to be vacancies. Excess and
+            deficit on different sites first compensate each other (antisites).
+
+        Plans are ranked by (1) fewest dopant or addition elements (net added atoms of the
+        sites count as one), so a compound that already
         contains every element wins (Ag0.97CuSe -> AgCuSe, not Cu2Se with Ag on Cu);
-        (2) smallest total site deviation, i.e. fewest vacancies/excess atoms (Sn on Pb
-        fills the A site exactly; Sn on Ti would leave Pb0.95 and Ti1.05); (3) chemical
-        cost of the merges (_host_merge_penalty); (4) written order, for exactly equal
-        amounts only (La0.5Sr0.5MnO3 -> LaMnO3 first, SrMnO3 second).
+        (2) fewest additions, so a substitution is preferred to an interstitial reading of
+        the same dopant (Gd on Mg in Mg3.5Gd0.03Sb2); (3) smallest total site deviation,
+        i.e. fewest vacancies/added atoms (Sn on Pb fills the A site exactly; Sn on Ti would
+        leave Pb0.95 and Ti1.05); (4) chemical cost of the merges (_host_merge_penalty);
+        (5) written order, for exactly equal amounts only (La0.5Sr0.5MnO3 -> LaMnO3 first,
+        SrMnO3 second).
         """
         symbols = [el.symbol for el in target_comp.elements]
         written = {el.symbol: float(target_comp[el]) for el in target_comp.elements}
         elems = {s: Element(s) for s in symbols}
+
+        def is_fractional(s):
+            return abs(written[s] - round(written[s])) > 1e-8
+
         options = {}
         for d in symbols:
             opts = [(None, 0.0, 0)]
@@ -2173,6 +2332,13 @@ class ProtoCSP:
                 if ((d in ANION_LIKE) != (h in ANION_LIKE)
                         and written[d] > HOST_ROLE_SWITCH_MAX_SHARE * written[h]):
                     continue
+                if written[d] > HOST_ROLE_SWITCH_MAX_SHARE * written[h]:
+                    xd, xh = getattr(elems[d], 'X', None), getattr(elems[h], 'X', None)
+                    dx = abs(xd - xh) if (xd is not None and xh is not None
+                                          and not math.isnan(xd) and not math.isnan(xh)) else 1.0
+                    same_group = getattr(elems[d], 'group', -1) == getattr(elems[h], 'group', -2)
+                    if dx > HOST_MAJOR_MERGE_MAX_DX and not same_group:
+                        continue
                 # Equal amounts: either element could be the host; the one written later
                 # is the dopant in the preferred reading.
                 order_pen = 1 if tie and order.get(h, 10 ** 6) > order.get(d, 10 ** 6) else 0
@@ -2180,6 +2346,7 @@ class ProtoCSP:
             options[d] = opts
 
         plans = []
+        seen = set()
         for combo in itertools.product(*(options[s] for s in symbols)):
             mapping = {d: h for d, (h, _, _) in zip(symbols, combo) if h is not None}
             if any(h in mapping for h in mapping.values()):
@@ -2187,46 +2354,76 @@ class ProtoCSP:
             totals: Dict[str, float] = defaultdict(float)
             for s in symbols:
                 totals[mapping.get(s, s)] += written[s]
-            ints = {el: int(math.floor(a + 0.5)) for el, a in totals.items()}
-            # Interstitial reading: an unmerged fractional element too small to fill a site
-            # of its own (rounds to 0) is an addition to the host (Yb0.2 in Co4Sb12, Cu0.01 in
-            # Bi2Te3). Accepted only when every host site is exactly whole and the additions
-            # are a small fraction of the host atoms; otherwise a normalized steel
-            # (Fe0.8 ... C0.1) would read as an Fe site 10 % empty with C on top.
-            interstitials = {el: totals[el] for el, v in ints.items()
-                             if v == 0 and el not in mapping.values()
-                             and abs(written[el] - round(written[el])) > 1e-8}
-            if interstitials:
-                host_total = sum(a for el, a in totals.items() if el not in interstitials)
-                if (any(abs(totals[el] - ints[el]) > 1e-6 for el in totals if el not in interstitials)
-                        or sum(interstitials.values()) > HOST_MAX_SITE_DEVIATION * host_total):
-                    continue
-                for el in interstitials:
-                    del totals[el], ints[el]
-            if not ints or any(v < 1 for v in ints.values()):
-                continue
-            deviations = {el: (totals[el] - ints[el]) / ints[el] for el in totals}
-            if any(abs(dv) > HOST_MAX_SITE_DEVIATION + 1e-12 for dv in deviations.values()):
-                continue
-            g = 0
-            for v in ints.values():
-                g = math.gcd(g, v)
-            counts = {el: v // g for el, v in ints.items()}
-            plans.append({
-                'site_map': mapping,
-                'interstitials': interstitials,
-                'site_totals': dict(totals),
-                'site_integers': ints,
-                'vacancies': {el: ints[el] - totals[el] for el in totals if ints[el] - totals[el] > 1e-9},
-                'excess': {el: totals[el] - ints[el] for el in totals if totals[el] - ints[el] > 1e-9},
-                'host_counts': counts,
-                'host_key': tuple(sorted(counts.items())),
-                'deviation': sum(abs(totals[el] - ints[el]) for el in totals),
-                'penalty': sum(p for _, p, _ in combo),
-                'order_penalty': sum(o for _, _, o in combo),
-            })
-        plans.sort(key=lambda p: (len(p['site_map']) + len(p['interstitials']), round(p['deviation'], 6),
-                                  round(p['penalty'], 2), p['order_penalty']))
+            # Unmerged fractional elements may be additions instead of sites of their own.
+            addable = [el for el in totals if el not in mapping.values() and is_fractional(el)]
+            for n_add in range(len(addable) + 1):
+                for added in itertools.combinations(addable, n_add):
+                    sites = {el: a for el, a in totals.items() if el not in added}
+                    if not sites:
+                        continue
+                    # Whole number per site: the nearest one, or the one below (rest added).
+                    choices = []
+                    for el, a in sites.items():
+                        near, low = int(math.floor(a + 0.5)), int(math.floor(a + 1e-9))
+                        choices.append(sorted({v for v in (near, low) if v >= 1}))
+                    if any(not c for c in choices):
+                        continue
+                    for picked in itertools.product(*choices):
+                        ints = dict(zip(sites, picked))
+                        site_vac = {el: ints[el] - a for el, a in sites.items() if ints[el] - a > 1e-9}
+                        site_exc = {el: a - ints[el] for el, a in sites.items() if a - ints[el] > 1e-9}
+                        if any(v / ints[el] > HOST_MAX_SITE_DEVIATION + 1e-12 for el, v in site_vac.items()):
+                            continue
+                        big_excess = any(v / ints[el] > HOST_MAX_SITE_DEVIATION + 1e-12 for el, v in site_exc.items())
+                        if big_excess and site_vac:
+                            # An excess beyond the site tolerance is only read as added atoms,
+                            # never traded against a deficit elsewhere.
+                            continue
+                        # Off-stoichiometry on two sites compensates (Cu1.02Fe0.98S2: the
+                        # extra Cu fills the missing Fe; Bi2Te1.95Se1.05; Tl8.95Bi1.05Te6):
+                        # the exchanged part stays in the composition and the doping step
+                        # puts it on the deficient sites as antisites, exactly. Only the net
+                        # imbalance is modelled: vacancies if the sites are under-filled
+                        # overall, interstitial atoms if over-filled, spread over the sites
+                        # in proportion to their own deficit/excess.
+                        net = sum(sites.values()) - sum(ints.values())
+                        vacancies, excess = {}, {}
+                        if net < -1e-9:
+                            tot = sum(site_vac.values())
+                            vacancies = {el: v * (-net) / tot for el, v in site_vac.items()}
+                        elif net > 1e-9:
+                            tot = sum(site_exc.values())
+                            excess = {el: v * net / tot for el, v in site_exc.items()}
+                        interstitials = {el: totals[el] for el in added}
+                        additions = sum(interstitials.values()) + sum(excess.values())
+                        host_atoms = sum(ints.values())
+                        if additions > 1e-9:
+                            if vacancies or additions > HOST_MAX_ADDITION_SHARE * host_atoms + 1e-9:
+                                continue
+                        g = 0
+                        for v in ints.values():
+                            g = math.gcd(g, v)
+                        counts = {el: v // g for el, v in ints.items()}
+                        key = (tuple(sorted(mapping.items())), tuple(sorted(added)), tuple(sorted(ints.items())))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        plans.append({
+                            'site_map': mapping,
+                            'interstitials': interstitials,
+                            'site_totals': dict(sites),
+                            'site_integers': ints,
+                            'vacancies': vacancies,
+                            'excess': excess,
+                            'host_counts': counts,
+                            'host_key': tuple(sorted(counts.items())),
+                            'n_additions': len(interstitials) + (1 if excess else 0),
+                            'deviation': sum(site_vac.values()) + sum(site_exc.values()) + sum(interstitials.values()),
+                            'penalty': sum(p for _, p, _ in combo),
+                            'order_penalty': sum(o for _, _, o in combo),
+                        })
+        plans.sort(key=lambda p: (len(p['site_map']) + p['n_additions'], p['n_additions'],
+                                  round(p['deviation'], 6), round(p['penalty'], 2), p['order_penalty']))
         return plans
 
     @staticmethod
@@ -2278,8 +2475,13 @@ class ProtoCSP:
         removed from that sublattice by _place_vacancies, in a cell large enough for the
         vacancy count to be whole. Without this the doping routine keeps every site filled
         and puts the other elements on the empty sites (Se antisites in Cu1.98Se). Excess
-        above the whole number is not modelled; it is reported in host_plan['excess'] and
-        flagged as possible interstitials.
+        above the whole number (Cu2.04Se, Mg3.5Sb2) is handled the same way in reverse: the
+        lattice is built for the whole number and the excess atoms of the site's own element
+        are inserted into voids by _insert_interstitials (previously the doping step turned
+        them into antisites on the other sublattice). If the atom limit leaves no cell where
+        a vacancy or excess count is whole, a cell near the limit is used and the count is
+        rounded, but never to zero: an implied vacancy is part of the target, so at least
+        one is placed and the candidate is flagged 'dopant_concentration_raised'.
 
         Candidates alternate between plans. Returns [] when no host is in the database, so
         the previous strategies run unchanged. A user site_map overrides the plan.
@@ -2295,7 +2497,8 @@ class ProtoCSP:
         chosen = []
         for plan in plans:
             if chosen and (plan['deviation'] > chosen[0][0]['deviation'] + 1e-9
-                           or len(plan['site_map']) != len(chosen[0][0]['site_map'])):
+                           or len(plan['site_map']) != len(chosen[0][0]['site_map'])
+                           or plan['n_additions'] != chosen[0][0]['n_additions']):
                 continue
             anon = Composition(plan['host_counts']).anonymized_formula
             if anon not in cache:
@@ -2325,27 +2528,39 @@ class ProtoCSP:
                 de = Element(d)
                 # Small atoms with no same-group host (C, H, B in metals) are left to the
                 # doping routine's interstitial test instead of being forced onto a site.
+                # An anion-like dopant merged onto an anion-like site is always forced: F on
+                # O in Bi0.9Na0.1CuSeO0.9F0.1 is a substitution, but F is small next to the
+                # mean host radius and was put into voids (composition off by 0.0125 L1).
                 same_group = any(getattr(he, 'group', -1) == getattr(de, 'group', -2) for he in host_elements)
-                if not same_group and de.atomic_radius and float(de.atomic_radius) / mean_radius < 0.65:
+                anion_on_anion = d in ANION_LIKE and h in ANION_LIKE
+                if (not same_group and not anion_on_anion and de.atomic_radius
+                        and float(de.atomic_radius) / mean_radius < 0.65):
                     continue
                 forced[d] = h
             for el in plan['interstitials']:
                 forced[el] = 'interstitial'
             forced.update(site_map or {})
 
-            # Composition with vacant sites filled by their host element; the vacancies are
-            # cut out afterwards. Amounts that set the cell size: every written amount and
-            # every vacancy amount must be whole in the final cell.
+            # Composition with vacant sites filled by their host element and excess atoms
+            # taken off; the vacancies are cut out and the excess inserted afterwards.
+            # Amounts that set the cell size: every written amount and every vacancy and
+            # excess amount must be whole in the final cell.
             filled = {el.symbol: float(target_comp[el]) for el in target_comp.elements}
             for h, v in plan['vacancies'].items():
                 filled[h] = filled.get(h, 0.0) + v
-            fill_comp = Composition(filled)
+            for h, v in plan['excess'].items():
+                filled[h] = max(0.0, filled.get(h, 0.0) - v)
+            fill_comp = Composition({el: a for el, a in filled.items() if a > 1e-12})
             per_fu = sum(plan['site_integers'].values())
             denom = 1
-            for amount in list(filled.values()) + list(plan['vacancies'].values()):
+            for amount in (list(filled.values()) + list(plan['vacancies'].values())
+                           + list(plan['excess'].values())):
                 denom = denom * Fraction(amount).limit_denominator(10 ** 6).denominator // math.gcd(
                     denom, Fraction(amount).limit_denominator(10 ** 6).denominator)
             exact_sites = per_fu * denom
+            # Room left for the excess atoms inserted after the lattice is built.
+            excess_share = sum(plan['excess'].values()) / per_fu
+            lattice_limit = int(math.floor(self.MAX_ATOMS / (1.0 + excess_share)))
 
             cands = []
             for base in ordered[:max_bases]:
@@ -2358,49 +2573,96 @@ class ProtoCSP:
                 except Exception:
                     hydrated['parent_space_group'] = 'Unknown'
                 cell_floor = min_atoms if min_atoms is not None else 1
-                if plan['vacancies']:
-                    # The vacancy count is only whole when the cell holds a multiple of
-                    # exact_sites host atoms; the doping routine only makes the filled
+                if plan['vacancies'] or plan['excess']:
+                    # The vacancy/excess counts are only whole when the cell holds a multiple
+                    # of exact_sites host atoms; the doping routine only makes the filled
                     # composition whole, so ask for a common multiple with the parent cell
                     # (Cu1.8Se on a 6-atom Cu2Se cell: 30 sites, 3 vacancies) unless it
-                    # exceeds MAX_ATOMS, where the count is rounded and reported by fidelity.
+                    # exceeds the atom limit, where the counts are rounded (at least one).
                     n_base = len(hydrated['structure'])
                     common = n_base * exact_sites // math.gcd(n_base, exact_sites)
-                    cell_floor = max(cell_floor, common if common <= self.MAX_ATOMS else exact_sites)
+                    if common <= lattice_limit:
+                        cell_floor = max(cell_floor, common)
+                    else:
+                        # No cell within the limit makes the vacancy/excess counts whole:
+                        # take the largest cell in which the lattice composition is still
+                        # exact, so the rounded counts come closest (Pb1.006S0.6Se0.4: 990
+                        # lattice atoms + 3 Pb, instead of 10 atoms + 1 Pb).
+                        fill_denom = 1
+                        for amount in list(filled.values()):
+                            d = Fraction(amount).limit_denominator(10 ** 6).denominator
+                            fill_denom = fill_denom * d // math.gcd(fill_denom, d)
+                        fill_sites = per_fu * fill_denom
+                        fill_common = n_base * fill_sites // math.gcd(n_base, fill_sites)
+                        if fill_common <= lattice_limit:
+                            cell_floor = max(cell_floor, (lattice_limit // fill_common) * fill_common)
+                        else:
+                            # Not even the lattice is exact within the limit: search the
+                            # upper half of the allowed sizes, where the smallest defect
+                            # counts are closest (Cu5.133Sn1.866S7 was built in 59 atoms).
+                            cell_floor = max(cell_floor, lattice_limit // 2)
                 try:
                     doped = self._generate_doped_structure(
                         hydrated, host_elements, fill_comp, min_atoms=cell_floor,
                         randomize_scaling=randomize_scaling, symmetrize=symmetrize, top_k=top_k,
                         sqs=sqs, sqs_mode=sqs_mode, sqs_iterations=sqs_iterations, sqs_seed=sqs_seed,
-                        output_disordered=output_disordered, site_map=forced) or []
+                        output_disordered=output_disordered, site_map=forced,
+                        max_atoms=lattice_limit) or []
                 except Exception as exc:
                     self._debug(f"[DEBUG] Host: substitution into {base.get('id')} failed: {exc}")
                     continue
                 for c in doped:
                     inner = c.get('method', 'Doping')
-                    removed = {}
-                    if plan['vacancies'] and not c.get('disordered_occupancy'):
+                    removed, added, raised = {}, {}, {}
+                    if (plan['vacancies'] or plan['excess']) and not c.get('disordered_occupancy'):
                         struct = c['structure']
-                        n_fu = struct.num_sites / per_fu
+                        # Formula units from the lattice sites only (forced interstitials of
+                        # unmerged elements are already in the structure).
+                        n_lattice = sum(1 for site in struct if site.specie.symbol in plan['site_totals']
+                                        or site.specie.symbol in plan['site_map'])
+                        n_fu = n_lattice / per_fu
+                        # Counts are rounded to the nearest whole number. A vacancy or net
+                        # excess that the formula implies is a defect of the target just like
+                        # a dopant element, so it is never rounded away: if the cell is too
+                        # small for it, one vacancy / one extra atom is placed and flagged
+                        # ('dopant_concentration_raised'), and the cell is the largest within
+                        # the atom limit (see cell_floor above) to keep that raise small.
                         for h, v in plan['vacancies'].items():
-                            removed[h] = int(round(v * n_fu))
-                            struct = self._place_vacancies(struct, h, removed[h])
+                            n = int(round(v * n_fu))
+                            if n == 0:
+                                n = 1
+                                raised[f"vacancy_{h}"] = {'target_per_formula_unit': round(v, 6),
+                                                          'generated_per_formula_unit': round(1 / n_fu, 6)}
+                            removed[h] = n
+                            struct = self._place_vacancies(struct, h, n)
                             if struct is None:
                                 break
                         if struct is None:
                             continue
+                        for h, v in plan['excess'].items():
+                            n = int(round(v * n_fu))
+                            if n == 0:
+                                n = 1
+                                raised[f"interstitial_{h}"] = {'target_per_formula_unit': round(v, 6),
+                                                               'generated_per_formula_unit': round(1 / n_fu, 6)}
+                            added[h] = n
+                            struct = self._insert_interstitials(struct, [Element(h)] * n)
                         c['structure'] = struct
                     c['doping_method'] = inner
                     vac_txt = (f"; Vacancies: {', '.join(f'{n} {h}' for h, n in removed.items())}"
                                if removed else '')
-                    c['method'] = f"Host Substitution ({inner}; Base: {host_formula}{vac_txt})"
+                    add_txt = (f"; Interstitial excess: {', '.join(f'{n} {h}' for h, n in added.items())}"
+                               if added else '')
+                    c['method'] = f"Host Substitution ({inner}; Base: {host_formula}{vac_txt}{add_txt})"
                     c['host_plan'] = {
                         'host_formula': host_formula,
                         'site_map': dict(plan['site_map']),
                         'vacancies_per_formula_unit': {h: round(v, 6) for h, v in plan['vacancies'].items()},
                         'vacancies_placed': removed,
                         'excess_per_formula_unit': {h: round(v, 6) for h, v in plan['excess'].items()},
+                        'excess_inserted': added,
                         'interstitials_per_formula_unit': {el: round(v, 6) for el, v in plan['interstitials'].items()},
+                        'defects_raised': raised,
                     }
                     cands.append(c)
             if cands:

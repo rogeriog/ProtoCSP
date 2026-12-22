@@ -457,14 +457,20 @@ def print_advisories(candidates: List[dict]) -> None:
             'or set --max-composition-mismatch to reject approximate candidates'
         ),
         'large_generated_supercell': 'large generated supercell: consider lowering --max-atoms or using --skip-symmetry-analysis for throughput',
-        'missing_target_elements': 'missing target elements: the dopant is too dilute for this cell; increase --min-atoms',
+        'missing_target_elements': 'missing target elements: an element of the target is absent from the generated structure',
         'host_site_vacancies': (
             'vacancies: a site of the host compound is written below its whole number '
             '(e.g. Cu1.98Se), so the missing atoms were removed from that sublattice'
         ),
-        'host_site_excess_possible_interstitials': (
-            'site excess: a site is written above its whole number (e.g. Cu2.02Se); the excess '
-            'may be interstitial and is not modelled, so the composition is approximate'
+        'host_site_interstitials': (
+            'interstitials: atoms written on top of the host compound (a site above its whole '
+            'number, e.g. Cu2.04Se or Mg3.5Sb2, or a filler such as Tl0.7 in Tl0.7Co4Sn0.75Sb11.25) '
+            'were inserted into voids; their positions are a geometric guess, relax before use'
+        ),
+        'dopant_concentration_raised': (
+            'dopant raised: an element, vacancy or interstitial is too dilute to be represented within '
+            '--max-atoms and was raised to one (see raised_concentrations in the metadata); raise '
+            '--max-atoms to get closer to the written amount'
         ),
         'transmutation_charge_mismatch': (
             'transmutation charge mismatch: the parent prototype\'s sites carry different oxidation states '
@@ -507,7 +513,7 @@ def main():
     parser.add_argument('--base-cif', type=str, default=None, help='Path to a manual CIF file to use as the structural base.')
 
     parser.add_argument('--min-atoms', type=int, default=None, help='Minimum atoms in supercell (default: 20 for the doping paths; smallest exact supercell for host substitution of fractional formulas)')
-    parser.add_argument('--max-atoms', type=int, default=1200, help='Maximum atoms in generated supercells (default: 1200)')
+    parser.add_argument('--max-atoms', type=int, default=1000, help='Maximum atoms in generated supercells, interstitials included (default: 1000). Compositions that need more are built at the closest composition within the limit and flagged')
     parser.add_argument('--max-composition-mismatch', type=float, default=None, help='Optional maximum allowed target/generated atomic-fraction L1 mismatch')
     parser.add_argument('--randomize-scaling', action='store_true', help='Slightly randomize supercell dimensions for more diversity')
     parser.add_argument('--symmetrize', action='store_true',

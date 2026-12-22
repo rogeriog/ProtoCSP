@@ -199,12 +199,122 @@ def test_substituted_and_added_dopants_differ():
     assert add["site_map"] == {} and add["interstitials"] == {"Na": pytest.approx(0.02)}
 
 
-def test_site_excess_is_flagged_not_modelled():
+def test_site_excess_is_inserted_as_interstitials():
+    # Cu2.04Se: the Cu site keeps its whole number (Cu2Se) and the 0.04 Cu excess goes
+    # into voids; before, the doping step made Cu antisites on the Se sublattice.
     lib = library(entry(antifluorite("Cu", "Se", a=5.76), "cu2se", -3.0))
     c = ProtoCSP(lib, check_symmetry=False).generate("Cu2.04Se", top_k=1)[0]
     assert c["method_family"] == "host_substitution"
     assert c["host_plan"]["excess_per_formula_unit"] == {"Cu": pytest.approx(0.04)}
-    assert "host_site_excess_possible_interstitials" in c["warnings"]
+    assert c["host_plan"]["excess_inserted"] == {"Cu": 1}
+    assert "host_site_interstitials" in c["warnings"]
+    comp = c["structure"].composition
+    assert comp.fractional_composition.almost_equals(Composition("Cu2.04Se").fractional_composition)
+    assert comp["Se"] == 25 and len(c["structure"]) == 76  # 25 formula units + 1 Cu
+
+
+def test_filler_written_above_half_with_substituted_anion_site():
+    # Tl0.7Co4Sn0.75Sb11.25: CoSb3 with Sn on Sb and Tl in the cages. Before, Tl0.7 rounded
+    # to a site of its own (no host) and Co4 was merged onto Sb (elemental Sb parent).
+    # (A plan with Tl also on Sb ranks earlier but needs Co4Sb13, which does not exist.)
+    skutterudite = Structure.from_spacegroup("Im-3", Lattice.cubic(9.04), ["Co", "Sb"],
+                                             [[0.25, 0.25, 0.25], [0, 0.335, 0.158]])
+    lib = library(entry(skutterudite, "cosb3", -4.0), entry(element("Sb", "Im-3m", 3.3), "sb", 0.0))
+    c = ProtoCSP(lib, check_symmetry=False).generate("Tl0.7Co4Sn0.75Sb11.25", top_k=1)[0]
+    assert c["method_family"] == "host_substitution" and same(c["parent_formula"], "CoSb3")
+    assert c["host_plan"]["site_map"] == {"Sn": "Sb"}
+    assert c["host_plan"]["interstitials_per_formula_unit"] == {"Tl": pytest.approx(0.7)}
+    comp = c["structure"].composition
+    assert comp.fractional_composition.almost_equals(Composition("Tl0.7Co4Sn0.75Sb11.25").fractional_composition)
+    assert len(c["structure"]) <= 1000
+
+
+def test_major_constituent_is_not_merged_and_site_excess_is_added():
+    # Mg3.5Gd0.03Sb2 (Mg-rich Mg3Sb2): Sb2 keeps its own sites (before: merged onto Mg,
+    # an elemental Mg host with 36 % Sb); the Mg site keeps Mg3 and 0.53 Mg is added.
+    csp = ProtoCSP({}, check_symmetry=False)
+    q = "Mg3.5Gd0.03Sb2"
+    plans = csp._host_plans(Composition(q), csp._written_element_order(q))
+    assert all("Sb" not in p["site_map"] for p in plans)
+    best = plans[0]
+    assert best["site_map"] == {"Gd": "Mg"}
+    assert best["host_key"] == (("Mg", 3), ("Sb", 2))
+    assert best["excess"] == {"Mg": pytest.approx(0.53)}
+
+
+@pytest.mark.parametrize("formula, host", [
+    ("Cu1.02Fe0.98S2", (("Cu", 1), ("Fe", 1), ("S", 2))),
+    ("Bi2Te1.95Se1.05", (("Bi", 2), ("Se", 1), ("Te", 2))),
+    ("Tl8.95Bi1.05Te6", (("Bi", 1), ("Te", 6), ("Tl", 9))),
+    ("Cu2.025Cd0.975SnSe4", (("Cd", 1), ("Cu", 2), ("Se", 4), ("Sn", 1))),
+])
+def test_compensating_off_stoichiometry_keeps_the_compound(formula, host):
+    # Excess on one site and deficit on another exchange (antisites); these regressed to
+    # CuS, Bi2Te3, Tl5Te3... when excess was always read as added atoms.
+    csp = ProtoCSP({}, check_symmetry=False)
+    best = csp._host_plans(Composition(formula), csp._written_element_order(formula))[0]
+    assert best["host_key"] == host
+    assert not best["vacancies"] and not best["excess"]
+
+
+def test_whole_number_dopant_can_complete_a_site():
+    # Cu10.5Ni0.5Zn1Sb4S13: Zn1 completes the tetrahedrite Cu12 site (the first-ranked
+    # Cu11ZnSb4S13 reading has no database host and is skipped by the lookup).
+    csp = ProtoCSP({}, check_symmetry=False)
+    q = "Cu10.5Ni0.5Zn1Sb4S13"
+    plans = csp._host_plans(Composition(q), csp._written_element_order(q))
+    assert any(p["host_key"] == (("Cu", 12), ("S", 13), ("Sb", 4)) and p["site_map"] == {"Ni": "Cu", "Zn": "Cu"}
+               for p in plans)
+
+
+def test_compensating_off_stoichiometry_builds_exact_antisites():
+    s = Structure.from_spacegroup("I-42d", Lattice.tetragonal(5.29, 10.42), ["Cu", "Fe", "S"],
+                                  [[0, 0, 0], [0, 0, 0.5], [0.257, 0.25, 0.125]])
+    lib = library(entry(s, "cufes2", -1.0))
+    c = ProtoCSP(lib, check_symmetry=False).generate("Cu1.02Fe0.98S2", top_k=1)[0]
+    assert same(c["parent_formula"], "CuFeS2")
+    assert c["fidelity"]["composition_exact"] is True
+
+
+def test_mg_rich_mg3sb2_builds_mg3sb2_with_mg_interstitials():
+    mg3sb2 = Structure(Lattice.hexagonal(4.57, 7.23), ["Mg", "Mg", "Mg", "Sb", "Sb"],
+                       [[0, 0, 0], [1 / 3, 2 / 3, 0.63], [2 / 3, 1 / 3, 0.37],
+                        [1 / 3, 2 / 3, 0.23], [2 / 3, 1 / 3, 0.77]])
+    lib = library(entry(mg3sb2, "mg3sb2", -1.0), entry(element("Mg", "Im-3m", 3.5), "mg", 0.0))
+    c = ProtoCSP(lib, check_symmetry=False).generate("Mg3.5Sb2", top_k=1)[0]
+    assert c["method_family"] == "host_substitution" and same(c["parent_formula"], "Mg3Sb2")
+    comp = c["structure"].composition
+    assert comp.fractional_composition.almost_equals(Composition("Mg3.5Sb2").fractional_composition)
+    assert "host_site_interstitials" in c["warnings"]
+
+
+def test_dilute_dopant_is_raised_not_dropped_within_atom_limit():
+    # Mg2Si0.999Bi0.001 needs 3000 atoms for one Bi: within the 1000-atom limit the Bi is
+    # kept as one atom (raised) instead of vanishing from a >1000-atom cell.
+    lib = library(entry(antifluorite("Mg", "Si"), "mg2si", -0.5))
+    c = ProtoCSP(lib, check_symmetry=False).generate("Mg2Si0.999Bi0.001", top_k=1)[0]
+    assert c["method_family"] == "host_substitution"
+    s = c["structure"]
+    assert len(s) <= 1000 and s.composition["Bi"] == 1
+    assert "dopant_concentration_raised" in c["warnings"]
+    assert c["raised_concentrations"]["Bi"]["generated"] > c["raised_concentrations"]["Bi"]["target"]
+
+
+def test_no_exact_cell_gives_closest_composition_not_a_tiny_cell():
+    # Pb1.006S0.6Se0.4: exact needs 5030 atoms. Before, the fallback built 8 atoms (L1 0.10).
+    lib = library(entry(rocksalt("Pb", "S", 5.94), "pbs", -4.0))
+    c = ProtoCSP(lib, check_symmetry=False).generate("Pb1.006S0.6Se0.4", top_k=1)[0]
+    assert len(c["structure"]) <= 1000
+    assert c["fidelity"]["composition_l1_mismatch"] < 0.005
+
+
+def test_atom_limit_is_enforced_and_can_be_raised():
+    lib = library(entry(antifluorite("Mg", "Si"), "mg2si", -0.5))
+    csp = ProtoCSP(lib, check_symmetry=False)
+    assert len(csp.generate("Mg2Si0.9995Bi0.0005", top_k=1)[0]["structure"]) <= 1000
+    csp.MAX_ATOMS = 6000
+    s = csp.generate("Mg2Si0.9995Bi0.0005", top_k=1)[0]["structure"]
+    assert len(s) == 6000 and s.composition["Bi"] == 1  # exact when the user allows it
 
 
 # --------------------------------------------------------------------------------------
@@ -278,3 +388,38 @@ def test_steels_keep_iron_base(steel):
     assert cands[0]["method_family"] != "host_substitution"
     assert cands[0]["parent_formula"] == "Fe"
     assert "no_host_compound_reading" in cands[0]["warnings"]
+
+
+@pytest.mark.parametrize("formula, host", [
+    ("Mg3.07Sb1.5Bi0.47Se0.03", "Mg"), ("Yb13.43Ce0.44Mn1.07Sb11.07", "Yb"), ("Ba7.97Ga15.95Sn30.05", "Sn"),
+])
+def test_major_constituent_does_not_collapse_into_an_elemental_host(formula, host):
+    # Sb1.5 on Mg3.07, Sb11.07 on Yb13.43, Ba8 on Sn30: a major constituent far in
+    # electronegativity must not be merged into another element's site.
+    csp = ProtoCSP({}, check_symmetry=False)
+    for p in csp._host_plans(Composition(formula), csp._written_element_order(formula)):
+        assert p["host_key"] != ((host, 1),)
+
+
+@pytest.mark.parametrize("formula, site_map", [
+    ("La0.5Sr0.5MnO3", {"Sr": "La"}), ("Zr0.5Hf0.5NiSn", {"Hf": "Zr"}), ("Ge0.55Pb0.45Te", {"Pb": "Ge"}),
+    ("Mg2Si0.4Sn0.6", {"Si": "Sn"}),
+])
+def test_close_major_constituents_still_share_a_site(formula, site_map):
+    csp = ProtoCSP({}, check_symmetry=False)
+    assert csp._host_plans(Composition(formula), csp._written_element_order(formula))[0]["site_map"] == site_map
+
+
+def test_fluorine_substitutes_oxygen_and_tiny_vacancy_is_kept():
+    # F on O is a substitution even though F is small (before: put into voids, L1 0.0125).
+    # A 0.0005 A-site deficit is part of the target: at least one vacancy is placed, in a
+    # cell near the atom limit, and flagged as raised.
+    lib = library(entry(perovskite("Sr", "Ti", "O"), "sto", -5.0))
+    csp = ProtoCSP(lib, check_symmetry=False)
+    c = csp.generate("SrTiO2.9F0.1", top_k=1)[0]
+    assert c["host_plan"]["site_map"] == {"F": "O"}
+    assert c["fidelity"]["composition_exact"] is True
+    d = csp.generate("Sr0.999La0.0005TiO3", top_k=1)[0]
+    assert d["host_plan"]["vacancies_placed"] == {"Sr": 1}
+    assert "dopant_concentration_raised" in d["warnings"] and "vacancy_Sr" in d["raised_concentrations"]
+    assert len(d["structure"]) > 400 and d["structure"].composition["La"] >= 1

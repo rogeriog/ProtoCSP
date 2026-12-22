@@ -304,3 +304,16 @@ def test_cli_site_map_manual_base_exact_composition(tmp_path):
     assert metadata["candidates"]
     assert metadata["candidates"][0]["fidelity"]["composition_exact"] is True
     assert metadata["settings"]["site_map"] == {"Bi": "Sb"}
+
+
+def test_grouping_approximant_is_repaired_to_the_target_composition():
+    # K0.3Rb0.7Cl: the RbCl host is absent, so grouping on NaCl gives an approximant in the
+    # 2-atom parent cell; generate() re-dopes it on the same framework to the exact target.
+    seed()
+    nacl = Structure.from_spacegroup("Fm-3m", Lattice.cubic(5.64), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    lib = {"AB": [entry(nacl, "nacl", -3.0)]}
+    c = ProtoCSP(lib).generate("K0.3Rb0.7Cl", top_k=1)[0]
+    assert c["method_family"] == "generalized_grouping"
+    assert c["method"].endswith("+ composition repair")
+    assert c["composition_repair"]["l1_before"] > 0
+    assert c["fidelity"]["composition_exact"] is True

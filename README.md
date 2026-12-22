@@ -288,7 +288,7 @@ python protocsp/tensor_generator.py convert output/tensor_data.npz \
 | Argument | Description |
 |----------|-------------|
 | `--min-atoms` | Minimum atoms in supercell (default: 20 for the doping paths; the smallest exact supercell for host substitution) |
-| `--max-atoms` | Maximum atoms in generated supercells (default: 1200); lower values can substantially reduce cost for high-throughput solid-solution generation |
+| `--max-atoms` | Maximum atoms in generated supercells, interstitials included (default: 1000). When no cell within the limit reproduces the composition exactly, the closest composition within it is built and every element keeps at least one atom (`dopant_concentration_raised`); larger cells only when this is raised explicitly |
 | `--max-composition-mismatch` | Optional maximum allowed target/generated atomic-fraction L1 mismatch; unset by default so approximate candidates are still returned with fidelity warnings |
 | `--randomize-scaling` | Randomize supercell dimensions for diversity |
 | `--symmetrize` | Use enumlib exhaustive enumeration (ordered, Ewald-ranked arrangements) in both doping and grouping paths instead of the default farthest-point sampling. Costs seconds per structure even when trivial, so it is intended for small careful batches rather than high-throughput generation |
@@ -358,12 +358,24 @@ material is:
   with interstitial C runs as before.
 * **Off-stoichiometry.** A site written below its whole number becomes vacancies on
   that sublattice (`Cu1.98Se` → Cu2Se with 1 Cu removed per 50 formula units), up to
-  10 % per site; above it, the excess is flagged (`host_site_excess_possible_interstitials`)
-  but not modelled.
+  10 % per site. A site written above its whole number keeps the whole number and the
+  excess atoms of that element are inserted into voids (`Cu2.04Se` → Cu2Se + Cu;
+  `Mg3.5Sb2`, the usual Mg-rich synthesis → Mg3Sb2 + 0.5 Mg), recorded as
+  `excess_inserted` and flagged `host_site_interstitials`.
 * **Substituted vs. added.** An element only substitutes into a site whose own amount
-  is fractional (`Na0.02Pb0.98Te`: Na on Pb). Written on top of whole sites it is an
-  addition and goes into voids (`Yb0.2Co4Sb12`: CoSb3 with Yb in the cages;
-  `Na0.02PbTe`: PbTe with added Na), recorded as `interstitials_per_formula_unit`.
+  is fractional (`Na0.02Pb0.98Te`: Na on Pb), and only if it is itself written with a
+  fractional amount (`Sb2` in `Mg3.5Sb2` has its own sites). Otherwise it may be an
+  addition that goes into voids (`Yb0.2Co4Sb12`: CoSb3 with Yb in the cages;
+  `Tl0.7Co4Sn0.75Sb11.25`: CoSb3 with Sn on Sb and Tl added; `Na0.02PbTe`: PbTe with
+  added Na), recorded as `interstitials_per_formula_unit`. All additions together are
+  at most 15 % of the host atoms and are never combined with vacancies.
+* **Atom limit.** The cell is the smallest one that makes the composition exact, up to
+  `--max-atoms` (1000). If none exists, the closest composition within the limit is
+  built; an element too dilute for it is raised to one atom rather than dropped, and the
+  candidate carries `dopant_concentration_raised` with the target and generated
+  fractions in `raised_concentrations`. Vacancies and interstitial excess implied by
+  the formula are treated the same way: never rounded away, raised to one if the cell
+  is too small, and flagged.
 * **No host reading.** When no compound reproduces the written sites (e.g.
   `Cu2.5Sn0.5Sb0.5Se3.5` = Cu2SnSe3 + Cu3SbSe4, a two-phase nominal composition), the
   earlier strategies run and the candidates carry `no_host_compound_reading`.
